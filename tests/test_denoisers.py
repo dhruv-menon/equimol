@@ -2,15 +2,9 @@ import pytest
 import torch
 
 from equimol.graphs.fully_connected import fully_connected_edges
-from equimol.models import EGNNCoordinateDenoiser, MolecularEGNNDenoiser
-from equimol.models import VectorEGNNCoordinateDenoiser, VectorEGNNDenoiser
+from equimol.models import EGNNCoordinateDenoiser, VectorEGNNCoordinateDenoiser
 
 pytestmark = pytest.mark.denoiser
-
-
-def test_coordinate_denoiser_legacy_aliases():
-    assert MolecularEGNNDenoiser is EGNNCoordinateDenoiser
-    assert VectorEGNNDenoiser is VectorEGNNCoordinateDenoiser
 
 
 def _rotation_matrix(dtype=torch.float32, device=None):

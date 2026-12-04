@@ -238,6 +238,3 @@ class VectorEGNNCoordinateDenoiser(nn.Module):
         return eps_hat
 
 
-VectorEGNNDenoiser = VectorEGNNCoordinateDenoiser
-
-

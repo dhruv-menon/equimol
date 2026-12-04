@@ -1,6 +1,6 @@
 # LR sweep for the irrep-egnn l_max ladder on rMD17 aspirin, split 1.
 # Runs 150 epochs at each LR for one rung, at C = 32 channels per l.
-# Usage (from the repo root): powershell -ExecutionPolicy Bypass -File .\sweep_lr.ps1 -Rung l3
+# Usage (from the repo root): powershell -ExecutionPolicy Bypass -File .\scripts\sweep_lr.ps1 -Rung l3
 
 param([Parameter(Mandatory)][ValidateSet("l0", "l1", "l2", "l3")][string]$Rung)
 

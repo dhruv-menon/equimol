@@ -229,6 +229,3 @@ class EGNNCoordinateDenoiser(nn.Module):
 
         eps_hat = gate * delta_x
         return eps_hat
-
-
-MolecularEGNNDenoiser = EGNNCoordinateDenoiser

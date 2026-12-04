@@ -45,13 +45,18 @@ uv sync --group dev
 uv run pytest -q
 ```
 
+The core install needs only PyTorch, PyTorch Geometric, NumPy and e3nn. Optional extras:
+
+- `equimol[viz]`: backbone trajectory GIFs (`equimol.visualization`)
+- `equimol[examples]`: everything the scripts in `examples/` import
+
 For CUDA training, install a CUDA-enabled PyTorch build in the local environment before running the trainers.
 
 ## Examples
 
 ```bash
 uv run python examples/trainers/qm9_regression.py --datapath data/qm9 --target mu
-uv run python examples/trainers/md17_regression.py --datapath data/md17 --molecule aspirin
+uv run python examples/trainers/md17_regression.py --datapath data/rmd17 --molecule aspirin --splits 1
 uv run python examples/trainers/protein_backbone_denoiser.py --pdb-dir data/cath/dompdb
 uv run python examples/samplers/protein_backbone_denoise.py --help
 ```
