@@ -8,20 +8,28 @@ license-files = ["LICENSE"]
 dependencies = [
     "torch>=2.3",
     "torch-geometric>=2.5",
-    "rdkit>=2023.9",
     "numpy>=1.26",
-    "pandas>=2.2",
-    "matplotlib>=3.8",
-    "jupyter>=1.0",
-    "pyyaml>6.0",
-    "tqdm>4.66",
-    "biopython>=1.87",
     "e3nn>=0.6.0",
 ]
+
+[project.optional-dependencies]
+# Backbone trajectory GIFs (equimol.visualization).
+viz = ["matplotlib>=3.8"]
+# Everything the scripts in examples/ import.
+examples = ["matplotlib>=3.8", "tqdm>4.66"]
 
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "matplotlib>=3.8",
+    "tqdm>4.66",
+]
+notebooks = [
+    "jupyter>=1.0",
+    "matplotlib>=3.8",
+    "pandas>=2.2",
+    "rdkit>=2023.9",
+    "tqdm>4.66",
 ]
 
 [build-system]

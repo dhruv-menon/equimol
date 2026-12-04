@@ -1,32 +1,44 @@
-"""PyTorch-native E(n)-equivariant molecular ML components.
+"""Equivariant graph neural networks for molecules and proteins.
 
-The package keeps the core invariant/equivariant operations separate from
-dataset-specific notebooks:
+Conventions used throughout the package:
 
 - invariant node features: h with shape [N, F]
-- equivariant coordinates: x with shape [N, D]
+- equivariant coordinates: x with shape [N, 3]
 - directed graph edges: edge_index with shape [2, E]
+- graph membership: batch with shape [N]
+
+Submodules hold the rest: equimol.layers (building blocks), equimol.data
+(datasets and batching), equimol.diffusion, equimol.geometry, equimol.features.
 """
 
 from .graphs import fully_connected_edges, knn_graph, radius_graph
-from .batching import dense_to_sparse_nodes
-from .layers import AttentiveEGNNLayer, EGNNLayer, GaussianRadialBasis, InvariantEdgeAttention, PairwiseDistance, global_mean_pool, segment_sum
-from .models import AttentiveEGNNBackbone, AttentiveEGNNRegressor, EGNNBackbone, EGNNRegressor
+from .models import (
+    AttentiveEGNNBackbone,
+    AttentiveEGNNRegressor,
+    EGNNBackbone,
+    EGNNCoordinateDenoiser,
+    EGNNRegressor,
+    IrrepEGNNRegressor,
+    VectorEGNNCoordinateDenoiser,
+    VectorEGNNRegressor,
+)
+from .tasks import EnergyForceTask
+from .training import Task, Trainer, TrainerConfig
 
 __all__ = [
     "AttentiveEGNNBackbone",
-    "AttentiveEGNNLayer",
     "AttentiveEGNNRegressor",
-    "EGNNLayer",
     "EGNNBackbone",
+    "EGNNCoordinateDenoiser",
     "EGNNRegressor",
-    "GaussianRadialBasis",
-    "InvariantEdgeAttention",
-    "PairwiseDistance",
-    "dense_to_sparse_nodes",
+    "EnergyForceTask",
+    "IrrepEGNNRegressor",
+    "Task",
+    "Trainer",
+    "TrainerConfig",
+    "VectorEGNNCoordinateDenoiser",
+    "VectorEGNNRegressor",
     "fully_connected_edges",
-    "global_mean_pool",
     "knn_graph",
     "radius_graph",
-    "segment_sum",
 ]

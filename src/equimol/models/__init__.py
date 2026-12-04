@@ -1,7 +1,7 @@
 """Task-level EGNN model recipes"""
 
-from .denoisers import EGNNCoordinateDenoiser, MolecularEGNNDenoiser
-from .vector_denoisers import VectorEGNNCoordinateDenoiser, VectorEGNNDenoiser
+from .denoisers import EGNNCoordinateDenoiser
+from .vector_denoisers import VectorEGNNCoordinateDenoiser
 from .regressors import EGNNRegressor
 from .regressors import AttentiveEGNNRegressor
 from .vector_egnn import VectorEGNNRegressor
@@ -16,8 +16,6 @@ __all__ = [
     "EGNNCoordinateDenoiser",
     "EGNNRegressor",
     "IrrepEGNNRegressor",
-    "MolecularEGNNDenoiser",
     "VectorEGNNCoordinateDenoiser",
     "VectorEGNNRegressor",
-    "VectorEGNNDenoiser",
 ]
