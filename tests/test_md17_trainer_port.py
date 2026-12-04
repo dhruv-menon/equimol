@@ -133,7 +133,6 @@ def _argv(tmp_path: Path, *extra: str) -> list[str]:
     if not root.exists():
         _write_fake_rmd17(root)
     return [
-        "--dataset", "rmd17",
         "--datapath", str(root),
         "--num-val", str(NUM_VAL),
         "--checkpoint-path", str(tmp_path / "ckpt.pt"),

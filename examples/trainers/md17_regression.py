@@ -1,10 +1,10 @@
-"""Train an EGNN energy/force regressor on MD17 or revised MD17 (rMD17).
+"""Train an EGNN energy/force regressor on revised MD17 (rMD17).
 
 rMD17 follows the NequIP/MACE protocol: for each official split, 950 train and
 50 validation frames from the official train indices, the official test
 indices as the test set, and test MAEs reported in meV and meV/A.
 
-    python examples/trainers/md17_regression.py --dataset rmd17 --datapath data/rmd17 --splits 1 2 3 4 5
+    python examples/trainers/md17_regression.py --datapath data/rmd17 --splits 1 2 3 4 5
 """
 
 from __future__ import annotations
@@ -22,11 +22,9 @@ from equimol.data import (
     KCAL_MOL_TO_MEV,
     build_radial_basis,
     compute_energy_stats,
-    load_md17,
     load_rmd17,
     prepare_md17_batch,
     read_rmd17_split,
-    split_md17,
     split_rmd17,
 )
 from equimol.models import (
@@ -94,26 +92,23 @@ def rmd17_split_indices(
 
 
 def subset_dataset(dataset, indices: torch.Tensor):
-    """Select frames by index from a PyG dataset (md17) or a list of frames (rmd17)."""
+    """Select frames by index from a list of frames or an indexable dataset."""
     if isinstance(dataset, list):
         return [dataset[int(i)] for i in indices]
     return dataset[indices.tolist()]
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Trainer for MD17 energy regression using equimol")
-    ap.add_argument("--dataset", choices=["md17", "rmd17"], default="md17", help="Original MD17 or revised MD17")
+    ap = argparse.ArgumentParser(description="Trainer for rMD17 energy/force regression using equimol")
     ap.add_argument(
         "--datapath",
         type=str,
         required=True,
-        help="MD17: PyG dataset root. rMD17: extracted rmd17 directory with npz_data/ and splits/",
+        help="Extracted rmd17 directory with npz_data/ and splits/",
     )
     ap.add_argument("--molecule", type=str, default="aspirin", help="Molecule name")
-    ap.add_argument("--seed", type=int, default=42, help="Seed for deterministic splitting")
-    ap.add_argument("--splits", type=int, nargs="+", default=[1], help="rMD17: official split ids to run (1-5)")
-    ap.add_argument("--num-val", type=int, default=50, help="rMD17: validation frames held out of the official train set")
-    ap.add_argument("--train-frac", type=float, default=0.9, help="Training set fraction in (0, 1)")
-    ap.add_argument("--val-frac", type=float, default=0.05, help="Validation set fraction in [0, 1)")
+    ap.add_argument("--seed", type=int, default=42, help="Seed for the train/validation partition")
+    ap.add_argument("--splits", type=int, nargs="+", default=[1], help="Official split ids to run (1-5)")
+    ap.add_argument("--num-val", type=int, default=50, help="Validation frames held out of the official train set")
     ap.add_argument("--fast-dev-run", action="store_true", help="Use small deterministic subsets")
     ap.add_argument("--fast-train-size", type=int, default=1000)
     ap.add_argument("--fast-val-size", type=int, default=200)
@@ -173,7 +168,7 @@ def main(argv=None):
     ap.add_argument("--ema-decay", type=float, default=None, help="EMA decay of the weights in (0, 1); off by default")
     args = ap.parse_args(argv)
 
-    if args.dataset == "rmd17" and args.resume_from_checkpoint is not None and len(args.splits) > 1:
+    if args.resume_from_checkpoint is not None and len(args.splits) > 1:
         raise ValueError("--resume-from-checkpoint resumes one run; pass a single --splits value")
     if args.cutoff_envelope != "none":
         # The envelope cutoff is the graph radius: a smaller graph radius would drop
@@ -188,19 +183,6 @@ def main(argv=None):
 
     datapath = Path(args.datapath)
     checkpoint_name = args.molecule.replace(" ", "_").replace("/", "_")
-
-    if args.dataset == "md17":
-        # ----- Load MD17 & generate a random split -----
-        dataset = load_md17(str(datapath), name=args.molecule)
-        train_idx, val_idx, test_idx = split_md17(
-            num_items=len(dataset),
-            train_frac=args.train_frac,
-            val_frac=args.val_frac,
-            seed=args.seed,
-        )
-        checkpoint_path = args.checkpoint_path or f"checkpoints/md17/{checkpoint_name}_energy.pt"
-        run_split(args, device, dataset, train_idx, val_idx, test_idx, checkpoint_path)
-        return None
 
     # ----- Load rMD17 once; each official split only changes the indices -----
     dataset, splits_dir = load_rmd17_dataset(datapath, args.molecule)
@@ -273,7 +255,7 @@ def run_split(
     )
 
     print(
-        f"device={device} dataset={args.dataset} molecule={args.molecule} "
+        f"device={device} dataset=rmd17 molecule={args.molecule} "
         f"train={train_idx.numel()} val={val_idx.numel()} test={test_idx.numel()} "
         f"mean={energy_mean.item():.6g} std={energy_std.item():.6g}",
         flush=True,

@@ -4,11 +4,9 @@ from .md17 import (
     KCAL_MOL_TO_MEV,
     MD17_MOLECULES,
     compute_energy_stats,
-    load_md17,
     load_rmd17,
     prepare_md17_batch,
     read_rmd17_split,
-    split_md17,
     split_rmd17,
 )
 from .qm9 import (
@@ -37,7 +35,6 @@ __all__ = [
     "compute_energy_stats",
     "compute_target_stats",
     "get_qm9_target_index",
-    "load_md17",
     "load_qm9",
     "load_rmd17",
     "prepare_md17_batch",
@@ -45,7 +42,6 @@ __all__ = [
     "prepare_qm9_batch",
     "ProteinBackboneBatchConfig",
     "read_rmd17_split",
-    "split_md17",
     "split_qm9",
     "split_rmd17",
 ]

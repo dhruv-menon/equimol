@@ -7,7 +7,6 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 from torch_geometric.data import Batch, Data
-from torch_geometric.datasets import MD17
 
 from equimol.data.types import GeometricBatch
 from equimol.features import (
@@ -49,37 +48,6 @@ def KCAL_MOL_TO_MEV(energy: float | torch.Tensor) -> float | torch.Tensor:
     if isinstance(energy, bool) or not isinstance(energy, (int, float, torch.Tensor)):
         raise TypeError(f"energy must be a number or a tensor, got {type(energy).__name__}")
     return energy * 43.3641
-
-
-def load_md17(root: str, name: str, train: bool | None = None) -> MD17:
-    return MD17(root=root, name=name, train=train)
-
-
-def split_md17(
-    num_items: int,
-    train_frac: float = 0.8,
-    val_frac: float = 0.1,
-    seed: int = 42,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if num_items <= 0:
-        raise ValueError(f"num_items must be positive, got {num_items}")
-    if train_frac <= 0 or train_frac >= 1.:
-        raise ValueError(f"train_frac must be in (0, 1), got {train_frac}")
-    if val_frac < 0 or val_frac >= 1.:
-        raise ValueError(f"val_frac must be in [0, 1), got {val_frac}")
-    if train_frac + val_frac >= 1.:
-        raise ValueError("train and val fractions must leave a non-empty test split")
-
-    train = int(num_items * train_frac)
-    val = int(num_items * val_frac)
-    if train == 0:
-        raise ValueError("train split is empty")
-    if num_items - train - val == 0:
-        raise ValueError("test split is empty")
-
-    generator = torch.Generator().manual_seed(seed)
-    perm = torch.randperm(num_items, generator=generator)
-    return perm[:train], perm[train: train + val], perm[train + val:]
 
 
 def read_rmd17_split(
