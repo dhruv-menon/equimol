@@ -3,6 +3,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from equimol.geometry.distances import squared_distance
+
 
 class PairwiseDistance(nn.Module):
     """Compute invariant pairwise distances for directed graph edges.
@@ -37,10 +39,9 @@ class PairwiseDistance(nn.Module):
         """Return pairwise distances with shape [E, 1]."""
 
         src, dst = edge_index
-        relative = x[src] - x[dst] # [E, D]
-        squared_distance = relative.pow(2).sum(dim = -1, keepdim = True) # [E, 1]
+        sq = squared_distance(x[src], x[dst]).unsqueeze(-1) # [E, 1]
 
         if self.squared:
-            return squared_distance
+            return sq
 
-        return torch.sqrt(squared_distance + self.eps) # [E, 1]
+        return torch.sqrt(sq + self.eps) # [E, 1]

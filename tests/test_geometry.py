@@ -19,7 +19,8 @@ from equimol.geometry import protein_backbone_angle_index
 from equimol.geometry import protein_backbone_bond_index
 from equimol.geometry import protein_backbone_topology
 from equimol.geometry import protein_backbone_torsion_index
-from equimol.utils import random_rotation, rotate, squared_distances, translate
+from equimol.layers import PairwiseDistance
+from equimol.utils import random_rotation, rotate, translate
 from equimol.graphs import backbone_atom_bond_graph, fully_connected_edges
 
 pytestmark = pytest.mark.geometry
@@ -32,6 +33,7 @@ def test_squared_distances_are_rigid_motion_invariant():
     rotation = random_rotation(3)
     shift = torch.tensor([2.0, -1.0, 0.5])
 
+    squared_distances = PairwiseDistance(squared=True)
     before = squared_distances(x, edge_index)
     after = squared_distances(translate(rotate(x, rotation), shift), edge_index)
 

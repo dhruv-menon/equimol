@@ -1,4 +1,4 @@
-# Geometry utilities for equivariance tests and molecular ML components
+# Rigid-motion helpers for equivariance tests (moving to the equivariance-testing library)
 
 from __future__ import annotations
 import torch
@@ -33,18 +33,3 @@ def random_rotation(dim: int = 3, *, device = None, dtype = None) -> torch.Tenso
 
     q, _ = torch.linalg.qr(torch.randn(dim, dim, device = device, dtype = dtype))
     return q
-
-
-def squared_distances(x: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
-    """Compute invariant pairwise squared distances for directed edges.
-
-    Args: - x: Coordinate tensor with shape [N, D]
-          - edge_index: Long tensor with shape [2, E]. The first row is source
-            node indices and the second row is target node indices.
-
-    Returns:
-        Tensor with shape [E, 1]"""
-
-    row, col = edge_index
-    rel = x[row] - x[col]
-    return (rel * rel).sum(dim = -1, keepdim = True)

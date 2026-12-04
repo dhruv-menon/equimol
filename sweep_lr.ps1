@@ -15,7 +15,7 @@ New-Item -ItemType Directory -Force logs | Out-Null
 foreach ($lr in "3e-4", "1e-3", "3e-3") {
   $name = "sweep_irrep_${Rung}_c32_lr$lr"
   uv run --no-sync python examples/trainers/md17_regression.py `
-    --dataset rmd17 --datapath data/rmd17 --molecule aspirin --splits 1 `
+    --datapath data/rmd17 --molecule aspirin --splits 1 `
     --model irrep-egnn --graph fully_connected --batch-size 5 --lr $lr `
     --irreps-hidden $rungs[$Rung][0] --irreps-edge $rungs[$Rung][1] `
     --epochs 150 --eval-every 1 --lambda-energy 1 --lambda-force 10 `
