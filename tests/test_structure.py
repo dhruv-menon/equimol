@@ -421,6 +421,51 @@ def test_batch_to_moves_tensors_to_an_accelerator():
         assert getattr(moved, name).device.type == _ACCELERATOR, name
 
 
+def test_with_pos_replaces_positions_and_keeps_topology():
+    batch = StructureBatch.from_structures([_mol(2, [(0, 1)], [1]), _mol(3, [(1, 2)], [2])])
+    original = batch.pos.clone()
+    new = torch.randn(5, 3)
+    moved = batch.with_pos(new)
+    assert moved is not batch
+    assert moved.pos is new
+    assert torch.equal(batch.pos, original)  # the original batch is untouched
+    for name in ("z", "batch", "bond_index", "bond_order"):
+        assert getattr(moved, name) is getattr(batch, name), name
+    assert moved.num_structures == batch.num_structures
+
+
+def test_with_pos_keeps_the_autograd_graph():
+    batch = StructureBatch.from_structures([_mol(3)])
+    x = torch.randn(3, 3, requires_grad=True)
+    batch.with_pos(x * 2).pos.sum().backward()
+    assert torch.equal(x.grad, torch.full((3, 3), 2.0))
+
+
+def test_with_pos_skips_full_validation(monkeypatch):
+    batch = StructureBatch.from_structures([_mol(2, [(0, 1)])])
+
+    def fail(*args, **kwargs):
+        raise AssertionError("full validation ran")
+
+    monkeypatch.setattr(StructureBatch, "__post_init__", fail)
+    batch.with_pos(torch.randn(2, 3))
+
+
+@pytest.mark.parametrize(
+    "pos, message",
+    [
+        (torch.randn(4, 3), "shape"),
+        (torch.randn(5, 2), "shape"),
+        (torch.ones(5, 3, dtype=torch.long), "floating"),
+        (torch.randn(5, 3, device="meta"), "on"),
+    ],
+)
+def test_with_pos_rejects_bad_positions(pos, message):
+    batch = StructureBatch.from_structures([_mol(2), _mol(3)])
+    with pytest.raises(ValueError, match=message):
+        batch.with_pos(pos)
+
+
 def test_batch_is_frozen():
     batch = StructureBatch.from_structures([_mol(2)])
     with pytest.raises(AttributeError):

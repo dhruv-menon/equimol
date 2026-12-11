@@ -1,3 +1,15 @@
+# --------------------------------------------------------
+#  █▀▀▀▀ ▄▀▀▀▄ █   █ ▀█▀ █▄ ▄█ ▄▀▀▀▄ █
+#  █▀▀▀  █ ▀▄▀ █   █  █  █ ▀ █ █   █ █
+#  ▀▀▀▀▀  ▀▀ ▀  ▀▀▀  ▀▀▀ ▀   ▀  ▀▀▀  ▀▀▀▀▀
+#
+# equimol: equivariant graph neural networks for molecules and proteins
+# Author: Dhruv Menon
+#
+# Apache License 2.0. See LICENSE in the repo root.
+# Copyright (c) 2026 Dhruv Menon
+# --------------------------------------------------------
+
 """Property tests for Euclidean symmetry.
 
 Check that any callable of coordinates respects E(3) (or a subgroup) by

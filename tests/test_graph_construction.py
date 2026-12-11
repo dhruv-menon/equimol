@@ -74,3 +74,28 @@ def test_backbone_atom_bond_graph_handles_empty_and_invalid_residue_counts():
 
     with pytest.raises(ValueError, match="num_residues"):
         backbone_atom_bond_graph(-1)
+
+
+def test_knn_graph_handles_coincident_points():
+    # Tied distances once made topk skip self, leaving ragged rows and a reshape error.
+    edge_index = knn_graph(torch.zeros(3, 3), k=1)
+    assert edge_index.shape == (2, 3)
+    assert not bool((edge_index[0] == edge_index[1]).any())
+
+
+def test_knn_graph_caps_k_at_the_graph_size():
+    edge_index = knn_graph(torch.randn(3, 3), k=10)
+    assert edge_index.shape == (2, 6)  # every ordered pair, no self-loops
+
+
+def test_knn_graph_single_node_has_no_edges_without_loops():
+    assert knn_graph(torch.randn(1, 3), k=2).shape == (2, 0)
+    assert knn_graph(torch.randn(1, 3), k=2, loop=True).tolist() == [[0], [0]]
+
+
+def test_knn_graph_accepts_positions_that_require_grad():
+    x = torch.randn(5, 3, requires_grad=True)
+    edge_index = knn_graph(x, k=2)
+    assert not edge_index.requires_grad
+    (x**2).sum().backward()  # x's own graph is untouched
+    assert x.grad is not None

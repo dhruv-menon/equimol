@@ -1,3 +1,15 @@
+# --------------------------------------------------------
+#  █▀▀▀▀ ▄▀▀▀▄ █   █ ▀█▀ █▄ ▄█ ▄▀▀▀▄ █
+#  █▀▀▀  █ ▀▄▀ █   █  █  █ ▀ █ █   █ █
+#  ▀▀▀▀▀  ▀▀ ▀  ▀▀▀  ▀▀▀ ▀   ▀  ▀▀▀  ▀▀▀▀▀
+#
+# equimol: equivariant graph neural networks for molecules and proteins
+# Author: Dhruv Menon
+#
+# Apache License 2.0. See LICENSE in the repo root.
+# Copyright (c) 2026 Dhruv Menon
+# --------------------------------------------------------
+
 """Task-agnostic training loop.
 
 The loop owns everything that is the same for every model and task:
