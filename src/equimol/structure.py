@@ -1,3 +1,15 @@
+# --------------------------------------------------------
+#  █▀▀▀▀ ▄▀▀▀▄ █   █ ▀█▀ █▄ ▄█ ▄▀▀▀▄ █
+#  █▀▀▀  █ ▀▄▀ █   █  █  █ ▀ █ █   █ █
+#  ▀▀▀▀▀  ▀▀ ▀  ▀▀▀  ▀▀▀ ▀   ▀  ▀▀▀  ▀▀▀▀▀
+#
+# equimol: equivariant graph neural networks for molecules and proteins
+# Author: Dhruv Menon
+#
+# Apache License 2.0. See LICENSE in the repo root.
+# Copyright (c) 2026 Dhruv Menon
+# --------------------------------------------------------
+
 """One frame of a molecule or protein: the object every loader produces.
 
 Loaders build a Structure; graph builders turn it into model inputs. Only facts

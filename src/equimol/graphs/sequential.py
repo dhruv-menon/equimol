@@ -1,3 +1,15 @@
+# --------------------------------------------------------
+#  █▀▀▀▀ ▄▀▀▀▄ █   █ ▀█▀ █▄ ▄█ ▄▀▀▀▄ █
+#  █▀▀▀  █ ▀▄▀ █   █  █  █ ▀ █ █   █ █
+#  ▀▀▀▀▀  ▀▀ ▀  ▀▀▀  ▀▀▀ ▀   ▀  ▀▀▀  ▀▀▀▀▀
+#
+# equimol: equivariant graph neural networks for molecules and proteins
+# Author: Dhruv Menon
+#
+# Apache License 2.0. See LICENSE in the repo root.
+# Copyright (c) 2026 Dhruv Menon
+# --------------------------------------------------------
+
 """graph construction between sequential edges within a specified window"""
 from __future__ import annotations
 from typing import Optional
