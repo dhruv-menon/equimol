@@ -12,6 +12,9 @@ from equimol.structure import ATOM_NAMES, RESIDUE_TYPES, UNK, Structure
 
 _ATOM_CODE = {name: i for i, name in enumerate(ATOM_NAMES)}
 _RESIDUE_CODE = {name: i for i, name in enumerate(RESIDUE_TYPES)}
+# Every name in ATOM_NAMES is a C, N, O or S atom. (biotite.structure.info.atomic_number
+# needs Biotite >= 2, which drops Python 3.10.)
+_ATOMIC_NUMBER = {"C": 6, "N": 7, "O": 8, "S": 16}
 
 
 def load_pdb(path: str | Path) -> Structure:
@@ -37,7 +40,7 @@ def load_pdb(path: str | Path) -> Structure:
 
     return Structure(
         pos=torch.from_numpy(atoms.coord).float(),
-        z=long(struc.info.atomic_number(atoms.element)),
+        z=long([_ATOMIC_NUMBER[element] for element in atoms.element]),
         bond_index=torch.cat([ij, ij.flip(0)], dim=1),  # [2, 2B]
         atom_name=long([_ATOM_CODE[name] for name in atoms.atom_name]),
         residue_index=long(struc.get_residue_positions(atoms, atom_ids)),
