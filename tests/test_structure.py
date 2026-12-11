@@ -25,7 +25,7 @@ Contract these tests assume (from the agreed field list):
 import pytest
 import torch
 
-from equimol.structure import ATOM_NAMES, Structure
+from equimol.structure import ATOM_NAMES, Structure, StructureBatch
 
 pytestmark = pytest.mark.structure
 
@@ -269,3 +269,207 @@ def test_ca_only_keeps_the_pos_dtype():
 def test_ca_only_needs_protein_fields():
     with pytest.raises(ValueError):
         water().ca_only()
+
+
+# ----- StructureBatch ----------------------------------------------------------------
+
+
+def _mol(n: int, bonds: list[tuple[int, int]] | None = None, order: list[int] | None = None) -> Structure:
+    """A molecule with n atoms and optional undirected bonds (stored both ways)."""
+    bond_index = bond_order = None
+    if bonds is not None:
+        pairs = bonds + [(j, i) for i, j in bonds]
+        bond_index = torch.tensor(pairs, dtype=torch.long).reshape(-1, 2).T
+        if order is not None:
+            bond_order = torch.tensor(order + order, dtype=torch.long)
+    return Structure(pos=torch.randn(n, 3), z=torch.arange(1, n + 1), bond_index=bond_index, bond_order=bond_order)
+
+
+def _prot(names: list[str], residues: list[int], chains: list[int] | None = None) -> Structure:
+    n = len(names)
+    return Structure(
+        pos=torch.randn(n, 3),
+        z=torch.full((n,), 6),
+        atom_name=torch.tensor([ATOM_NAMES.index(name) for name in names], dtype=torch.long),
+        residue_index=torch.tensor(residues, dtype=torch.long),
+        residue_type=torch.zeros(n, dtype=torch.long),
+        chain_id=torch.tensor(chains if chains is not None else [0] * n, dtype=torch.long),
+    )
+
+
+def _assert_same(a: Structure, b: Structure) -> None:
+    for name in ("pos", "z", "bond_index", "bond_order", "atom_name", "residue_index", "residue_type", "chain_id"):
+        x, y = getattr(a, name), getattr(b, name)
+        assert (x is None) == (y is None), name
+        if x is not None:
+            assert torch.equal(x, y), name
+
+
+def test_batch_concatenates_atoms_and_numbers_structures():
+    a, b = _mol(2), _mol(3)
+    batch = StructureBatch.from_structures([a, b])
+    assert batch.num_atoms == 5
+    assert batch.num_structures == 2
+    assert batch.batch.tolist() == [0, 0, 1, 1, 1]
+    assert batch.batch.dtype == torch.long
+    assert torch.equal(batch.pos, torch.cat([a.pos, b.pos]))
+    assert torch.equal(batch.z, torch.cat([a.z, b.z]))
+
+
+def test_batch_offsets_bonds_by_each_structures_first_atom():
+    batch = StructureBatch.from_structures([_mol(2, [(0, 1)]), _mol(3, [(0, 2)])])
+    pairs = set(zip(batch.bond_index[0].tolist(), batch.bond_index[1].tolist()))
+    assert pairs == {(0, 1), (1, 0), (2, 4), (4, 2)}
+
+
+def test_batch_keeps_bond_order_aligned():
+    batch = StructureBatch.from_structures([_mol(2, [(0, 1)], [2]), _mol(3, [(0, 2), (1, 2)], [1, 3])])
+    order = dict(zip(zip(batch.bond_index[0].tolist(), batch.bond_index[1].tolist()), batch.bond_order.tolist()))
+    assert order[(0, 1)] == order[(1, 0)] == 2
+    assert order[(2, 4)] == 1
+    assert order[(3, 4)] == order[(4, 3)] == 3
+
+
+def test_batch_keeps_protein_numbering_per_structure():
+    a = _prot(["N", "CA", "C"], [0, 0, 0])
+    b = _prot(["N", "CA", "N", "CA"], [0, 0, 1, 1], chains=[0, 0, 1, 1])
+    batch = StructureBatch.from_structures([a, b])
+    assert batch.residue_index.tolist() == [0, 0, 0, 0, 0, 1, 1]
+    assert batch.chain_id.tolist() == [0, 0, 0, 0, 0, 1, 1]
+    assert batch.is_protein
+
+
+def test_batch_round_trips_through_to_structures():
+    structures = [_mol(2, [(0, 1)], [1]), _mol(1, [], []), _mol(3, [(0, 1), (1, 2)], [2, 1])]
+    back = StructureBatch.from_structures(structures).to_structures()
+    assert len(back) == 3
+    for original, restored in zip(structures, back):
+        _assert_same(original, restored)
+
+
+def test_batch_round_trips_proteins_and_unknown_bonds():
+    structures = [_prot(["N", "CA"], [0, 0]), _prot(["CA", "CA", "CA"], [0, 1, 2])]
+    batch = StructureBatch.from_structures(structures)
+    assert batch.bond_index is None
+    for original, restored in zip(structures, batch.to_structures()):
+        _assert_same(original, restored)
+
+
+def test_batch_handles_empty_structures():
+    empty = Structure(pos=torch.zeros(0, 3), z=torch.zeros(0, dtype=torch.long))
+    batch = StructureBatch.from_structures([_mol(2), empty, _mol(1)])
+    assert batch.num_structures == 3
+    assert batch.batch.tolist() == [0, 0, 2]
+    assert [s.num_atoms for s in batch.to_structures()] == [2, 0, 1]
+
+
+def test_batch_keeps_trailing_empty_structures():
+    empty = Structure(pos=torch.zeros(0, 3), z=torch.zeros(0, dtype=torch.long))
+    batch = StructureBatch.from_structures([_mol(2), empty, empty])
+    assert batch.num_structures == 3
+    assert [s.num_atoms for s in batch.to_structures()] == [2, 0, 0]
+
+
+def test_batch_ca_only_keeps_ca_atoms_of_every_structure():
+    a = _prot(["N", "CA", "C"], [0, 0, 0])
+    b = _prot(["N", "CA", "N", "CA"], [0, 0, 1, 1])
+    batch = StructureBatch.from_structures([a, b]).ca_only()
+    assert isinstance(batch, StructureBatch)
+    assert batch.batch.tolist() == [0, 1, 1]
+    assert batch.num_structures == 2
+    assert torch.equal(batch.pos, torch.stack([a.pos[1], b.pos[1], b.pos[3]]))
+    assert batch.residue_index.tolist() == [0, 0, 1]
+
+
+def test_batch_ca_only_renumbers_bonds_within_structures():
+    ca = ATOM_NAMES.index("CA")
+    s = Structure(
+        pos=torch.randn(3, 3),
+        z=torch.full((3,), 6),
+        bond_index=torch.tensor([[0, 2], [2, 0]]),  # CA - CA across the N in between
+        atom_name=torch.tensor([ca, ATOM_NAMES.index("N"), ca]),
+        residue_index=torch.tensor([0, 1, 1]),
+        residue_type=torch.zeros(3, dtype=torch.long),
+        chain_id=torch.zeros(3, dtype=torch.long),
+    )
+    batch = StructureBatch.from_structures([s, s]).ca_only()
+    pairs = set(zip(batch.bond_index[0].tolist(), batch.bond_index[1].tolist()))
+    assert pairs == {(0, 1), (1, 0), (2, 3), (3, 2)}
+
+
+def test_batch_ca_only_rejects_non_protein():
+    with pytest.raises(ValueError, match="protein"):
+        StructureBatch.from_structures([_mol(2)]).ca_only()
+
+
+def test_batch_to_moves_every_tensor_and_returns_a_new_batch():
+    batch = StructureBatch.from_structures([_mol(2, [(0, 1)])])
+    moved = batch.to("cpu")
+    assert moved is not batch
+    assert moved.num_structures == 1
+    assert torch.equal(moved.bond_index, batch.bond_index)
+
+
+_ACCELERATOR = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else None
+
+
+@pytest.mark.skipif(_ACCELERATOR is None, reason="needs a CUDA or MPS device")
+def test_batch_to_moves_tensors_to_an_accelerator():
+    batch = StructureBatch.from_structures([_prot(["N", "CA"], [0, 0]), _prot(["CA"], [0])])
+    moved = batch.to(_ACCELERATOR)
+    for name in ("pos", "z", "batch", "atom_name", "residue_index", "residue_type", "chain_id"):
+        assert getattr(moved, name).device.type == _ACCELERATOR, name
+
+
+def test_batch_is_frozen():
+    batch = StructureBatch.from_structures([_mol(2)])
+    with pytest.raises(AttributeError):
+        batch.pos = torch.zeros(2, 3)
+
+
+def test_from_structures_rejects_an_empty_list():
+    with pytest.raises(ValueError):
+        StructureBatch.from_structures([])
+
+
+@pytest.mark.parametrize(
+    "structures",
+    [
+        [_mol(2, [(0, 1)]), _mol(2)],  # bonds known for one, unknown for the other
+        [_mol(2, [(0, 1)], [1]), _mol(2, [(0, 1)])],  # bond_order for one only
+        [_prot(["CA"], [0]), _mol(1)],  # protein and molecule
+    ],
+)
+def test_from_structures_rejects_mixed_optional_fields(structures):
+    with pytest.raises(ValueError, match="all structures or none"):
+        StructureBatch.from_structures(structures)
+
+
+def _fields(**overrides):
+    base = dict(
+        pos=torch.zeros(3, 3), z=torch.ones(3, dtype=torch.long), batch=torch.tensor([0, 0, 1]), num_structures=2
+    )
+    return {**base, **overrides}
+
+
+def test_batch_reuses_structure_validation():
+    with pytest.raises(ValueError, match="pos"):
+        StructureBatch(**_fields(pos=torch.zeros(3, 2)))
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        (dict(batch=torch.tensor([0, 0])), "batch"),  # wrong length
+        (dict(batch=torch.tensor([0.0, 0.0, 1.0])), "batch"),  # not integer
+        (dict(batch=torch.tensor([0, 0, 2])), "outside"),  # index >= num_structures
+        (dict(batch=torch.tensor([0, -1, 0])), "outside"),  # negative
+        (dict(batch=torch.tensor([1, 0, 1])), "non-decreasing"),  # not contiguous
+        (dict(num_structures=-1, batch=torch.zeros(0, dtype=torch.long), pos=torch.zeros(0, 3),
+              z=torch.zeros(0, dtype=torch.long)), "num_structures"),
+        (dict(bond_index=torch.tensor([[1, 2], [2, 1]])), "links two structures"),
+    ],
+)  # fmt: skip
+def test_batch_rejects_invalid_fields(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        StructureBatch(**_fields(**overrides))

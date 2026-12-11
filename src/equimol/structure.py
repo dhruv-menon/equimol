@@ -7,7 +7,7 @@ edge features) are computed elsewhere, on demand.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 
 import torch
 
@@ -30,6 +30,8 @@ RESIDUE_TYPES: tuple[str, ...] = (
 UNK = RESIDUE_TYPES.index("UNK")
 
 PROTEIN_FIELDS = ("atom_name", "residue_index", "residue_type", "chain_id")
+# Per-atom Structure fields, concatenated along the atom axis when batching.
+ATOM_FIELDS = ("pos", "z", *PROTEIN_FIELDS)
 
 _INT_DTYPES = frozenset({torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64})
 
@@ -111,7 +113,7 @@ class Structure:
             self,
             bond_index=bond_index,
             bond_order=bond_order,
-            **{name: getattr(self, name)[keep] for name in ("pos", "z", *PROTEIN_FIELDS)},
+            **{name: getattr(self, name)[keep] for name in ATOM_FIELDS},
         )
 
     # ----- Validation helpers ---------------------------------------------------------
@@ -165,3 +167,110 @@ class Structure:
             bool(((self.atom_name >= 0) & (self.atom_name < len(ATOM_NAMES))).all()),
             "atom_name has a code outside ATOM_NAMES",
         )
+
+
+@dataclass(frozen=True)
+class StructureBatch:
+    """Several Structures joined into one, the input every graph builder and model takes.
+
+    Holds the same fields as Structure, concatenated along the atom axis, plus:
+        batch: [N_total] integer, which structure each atom belongs to. Non-decreasing, so each
+            structure's atoms are contiguous: [0, 0, 0, 1, 1, 2, ...].
+        num_structures: number of structures, including any with no atoms.
+
+    bond_index is offset into the concatenated atoms and never links two structures;
+    residue_index and chain_id stay numbered within each structure. Build one with
+    from_structures(); get the pieces back with to_structures().
+    """
+
+    pos: torch.Tensor
+    z: torch.Tensor
+    batch: torch.Tensor
+    num_structures: int
+    bond_index: torch.Tensor | None = None
+    bond_order: torch.Tensor | None = None
+    atom_name: torch.Tensor | None = None
+    residue_index: torch.Tensor | None = None
+    residue_type: torch.Tensor | None = None
+    chain_id: torch.Tensor | None = None
+
+    def __post_init__(self) -> None:
+        # The concatenation is itself a valid (disconnected) Structure, so reuse its checks.
+        joined = self._joined()
+        n = joined.num_atoms
+        Structure._check_int("batch", self.batch, (n,))
+        _check(self.num_structures >= 0, f"num_structures must be >= 0, got {self.num_structures}")
+        if n:
+            _check(
+                bool((self.batch >= 0).all()) and int(self.batch.max()) < self.num_structures,
+                f"batch has a structure index outside [0, {self.num_structures})",
+            )
+            _check(bool((self.batch[1:] >= self.batch[:-1]).all()), "batch must be non-decreasing")
+        if self.bond_index is not None:
+            src, dst = self.bond_index
+            _check(bool((self.batch[src] == self.batch[dst]).all()), "bond_index links two structures")
+
+    @classmethod
+    def from_structures(cls, structures: list[Structure]) -> StructureBatch:
+        """Concatenate structures, offsetting bond indices by each structure's first atom.
+
+        All structures must agree on which optional fields they have (protein fields,
+        bond_index, bond_order), so the batch never has fields known for only some atoms.
+        """
+        _check(len(structures) > 0, "from_structures needs at least one Structure")
+        for name in ("bond_index", "bond_order", "atom_name"):
+            given = {getattr(s, name) is not None for s in structures}
+            _check(len(given) == 1, f"{name} must be given for all structures or none")
+
+        first = structures[0]
+        counts = torch.tensor([s.num_atoms for s in structures], device=first.pos.device)
+        joined = {name: torch.cat([getattr(s, name) for s in structures]) for name in ATOM_FIELDS
+                  if getattr(first, name) is not None}  # fmt: skip
+        if first.bond_index is not None:
+            offsets = torch.cumsum(counts, 0) - counts
+            joined["bond_index"] = torch.cat([s.bond_index + offset for s, offset in zip(structures, offsets)], dim=1)
+        if first.bond_order is not None:
+            joined["bond_order"] = torch.cat([s.bond_order for s in structures])
+        batch = torch.repeat_interleave(torch.arange(len(structures), device=counts.device), counts)
+        return cls(batch=batch, num_structures=len(structures), **joined)
+
+    def to_structures(self) -> list[Structure]:
+        """Split back into one Structure per batch entry; the inverse of from_structures."""
+        counts = torch.bincount(self.batch, minlength=self.num_structures).tolist()
+        starts = [sum(counts[:i]) for i in range(len(counts))]
+        per_atom = {name: getattr(self, name).split(counts) for name in ATOM_FIELDS
+                    if getattr(self, name) is not None}  # fmt: skip
+        structures = []
+        for i, start in enumerate(starts):
+            fields_i = {name: parts[i] for name, parts in per_atom.items()}
+            if self.bond_index is not None:
+                mine = self.batch[self.bond_index[0]] == i
+                fields_i["bond_index"] = self.bond_index[:, mine] - start
+                if self.bond_order is not None:
+                    fields_i["bond_order"] = self.bond_order[mine]
+            structures.append(Structure(**fields_i))
+        return structures
+
+    @property
+    def num_atoms(self) -> int:
+        return self.pos.shape[0]
+
+    @property
+    def is_protein(self) -> bool:
+        return self.atom_name is not None
+
+    def ca_only(self) -> StructureBatch:
+        """Return a new batch holding only the CA atoms of every structure."""
+        _check(self.is_protein, "ca_only() needs the protein fields; this batch has none")
+        ca = self._joined().ca_only()
+        keep = self.atom_name == CA
+        return replace(self, batch=self.batch[keep], **{f.name: getattr(ca, f.name) for f in fields(ca)})
+
+    def to(self, device: torch.device | str) -> StructureBatch:
+        """Return a copy with every tensor on ``device``."""
+        moved = {f.name: getattr(self, f.name) for f in fields(self)}
+        return replace(self, **{k: v.to(device) for k, v in moved.items() if isinstance(v, torch.Tensor)})
+
+    def _joined(self) -> Structure:
+        """The concatenated fields as one Structure (validates them on construction)."""
+        return Structure(**{f.name: getattr(self, f.name) for f in fields(Structure)})
