@@ -19,6 +19,7 @@ edge features) are computed elsewhere, on demand.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, fields, replace
 
 import torch
@@ -282,6 +283,23 @@ class StructureBatch:
         """Return a copy with every tensor on ``device``."""
         moved = {f.name: getattr(self, f.name) for f in fields(self)}
         return replace(self, **{k: v.to(device) for k, v in moved.items() if isinstance(v, torch.Tensor)})
+
+    def with_pos(self, pos: torch.Tensor) -> StructureBatch:
+        """Return a copy with new positions and the same topology, e.g. at each sampling step.
+
+        Only ``pos`` is checked: everything else is unchanged and was validated when this batch
+        was built, so the full validation is skipped. ``pos`` is stored as given, keeping its
+        autograd graph.
+        """
+        _check(
+            pos.shape == self.pos.shape,
+            f"pos must have shape {list(self.pos.shape)}, got {tuple(pos.shape)}",
+        )
+        _check(pos.is_floating_point(), f"pos must be floating point, got {pos.dtype}")
+        _check(pos.device == self.pos.device, f"pos must be on {self.pos.device}, got {pos.device}")
+        moved = copy.copy(self)
+        object.__setattr__(moved, "pos", pos)  # frozen dataclass: bypasses __post_init__ on purpose
+        return moved
 
     def _joined(self) -> Structure:
         """The concatenated fields as one Structure (validates them on construction)."""

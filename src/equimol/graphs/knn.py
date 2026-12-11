@@ -53,12 +53,16 @@ def knn_graph(
         n = nodes.numel()
         if n == 0:
             continue
-        local_k = min(k + (0 if loop else 1), n)
-        dist = torch.cdist(x[nodes], x[nodes])
-        nbr = dist.topk(local_k, largest=False).indices
+        pts = x[nodes].detach()  # neighbour choice is not differentiable; don't build a graph
+        dist = torch.cdist(pts, pts)
         if not loop:
-            nbr = nbr[nbr != torch.arange(n, device=x.device).unsqueeze(1)].view(n, -1)
-            nbr = nbr[:, : min(k, max(n - 1, 0))]
+            # Exclude self before topk: with tied distances (coincident atoms) topk may not
+            # return self first, so filtering it out afterwards leaves ragged rows.
+            dist.fill_diagonal_(float("inf"))
+        local_k = min(k, n if loop else n - 1)
+        if local_k == 0:
+            continue
+        nbr = dist.topk(local_k, largest=False).indices
         row = nodes.repeat_interleave(nbr.size(1))
         col = nodes[nbr.reshape(-1)]
         edges.append(torch.stack([row, col], dim=0))

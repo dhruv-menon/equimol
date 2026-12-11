@@ -60,6 +60,7 @@ markers = [
     "pdb: PDB loading tests",
     "structure: Structure dataclass tests",
     "graph_batch: GraphBatch dataclass tests",
+    "pipeline: graph builders, featurizers and GraphPipeline tests",
     "pooling: graph-level pooling layer tests",
     "radial: radial distance expansion tests",
     "regressor: graph-level EGNN regressor tests",
