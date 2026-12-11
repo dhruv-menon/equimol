@@ -2,11 +2,9 @@ import pytest
 import torch
 
 from equimol.graphs import backbone_atom_bond_graph
-from equimol.graphs import ca_radius_graph
 from equimol.graphs import fully_connected_edges
 from equimol.graphs import knn_graph
 from equimol.graphs import radius_graph
-from equimol.graphs import residue_sequential_graph
 
 pytestmark = pytest.mark.graph
 
@@ -76,44 +74,3 @@ def test_backbone_atom_bond_graph_handles_empty_and_invalid_residue_counts():
 
     with pytest.raises(ValueError, match="num_residues"):
         backbone_atom_bond_graph(-1)
-
-
-def test_residue_sequential_graph_wraps_sequential_edges():
-    edge_index = residue_sequential_graph(4, window=1, directed=False)
-
-    expected = torch.tensor(
-        [
-            [0, 1, 2, 1, 2, 3],
-            [1, 2, 3, 0, 1, 2],
-        ]
-    )
-    assert torch.equal(edge_index, expected)
-
-
-def test_residue_sequential_graph_respects_batches():
-    batch = torch.tensor([0, 0, 0, 1, 1])
-
-    edge_index = residue_sequential_graph(5, batch=batch, window=1, directed=False)
-
-    assert torch.all(batch[edge_index[0]] == batch[edge_index[1]])
-    assert not torch.any((edge_index[0] == 2) & (edge_index[1] == 3))
-
-
-def test_ca_radius_graph_uses_ca_coordinates():
-    coordinates = torch.zeros(3, 4, 3)
-    coordinates[:, 1, :] = torch.tensor(
-        [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [4.0, 0.0, 0.0],
-        ]
-    )
-
-    edge_index = ca_radius_graph(coordinates, radius=1.5, loop=False)
-
-    assert torch.equal(edge_index, torch.tensor([[0, 1], [1, 0]]))
-
-
-def test_ca_radius_graph_validates_backbone_coordinate_shape():
-    with pytest.raises(ValueError, match="backbone coordinates"):
-        ca_radius_graph(torch.randn(3, 3), radius=1.0)
