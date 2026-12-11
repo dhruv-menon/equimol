@@ -6,9 +6,6 @@ from typing import Optional
 
 import torch
 
-from equimol.graphs.radius import radius_graph
-from equimol.graphs.sequential import sequential_edges
-
 
 def _validate_backbone_coordinates(coordinates: torch.Tensor) -> None:
     if coordinates.ndim != 3:
@@ -101,63 +98,3 @@ def backbone_atom_bond_graph(
         col = torch.cat([col, nodes])
 
     return torch.stack([row, col], dim=0)
-
-
-def residue_sequential_graph(
-    num_residues: int,
-    *,
-    batch: Optional[torch.Tensor] = None,
-    window: int = 1,
-    directed: bool = False,
-    loop: bool = False,
-    device: Optional[torch.device] = None,
-) -> torch.Tensor:
-    """Build residue-level sequence-local edges.
-
-    Shapes:
-        - residue nodes: [R]
-        - batch: [R] or None
-        - output edge_index: [2, E]
-
-    Complexity:
-        - O(R * window)
-    """
-    return sequential_edges(
-        num_nodes=num_residues,
-        batch=batch,
-        window=window,
-        directed=directed,
-        loop=loop,
-        device=device,
-    )
-
-
-def ca_radius_graph(
-    coordinates: torch.Tensor,
-    radius: float,
-    *,
-    batch: Optional[torch.Tensor] = None,
-    loop: bool = False,
-) -> torch.Tensor:
-    """Build residue-level spatial edges using CA coordinates.
-
-    Shapes:
-        - coordinates: [R, 4, 3]
-        - batch: [R] or None
-        - output edge_index: [2, E]
-
-    Atom order:
-        - CA is coordinates[:, 1, :]
-
-    Complexity:
-        - Uses the current radius graph backend.
-    """
-    _validate_backbone_coordinates(coordinates)
-
-    ca_coordinates = coordinates[:, 1, :]
-    return radius_graph(
-        ca_coordinates,
-        radius=radius,
-        batch=batch,
-        loop=loop,
-    )
