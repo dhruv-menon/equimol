@@ -10,6 +10,7 @@ dependencies = [
     "torch-geometric>=2.5",
     "numpy>=1.26",
     "e3nn>=0.6.0",
+    "biotite>=1.2.0",
 ]
 
 [project.optional-dependencies]
@@ -56,6 +57,7 @@ markers = [
     "feature: molecular/protein feature construction tests",
     "geometry: geometric utility tests",
     "graph: graph construction tests",
+    "pdb: PDB loading tests",
     "structure: Structure dataclass tests",
     "pooling: graph-level pooling layer tests",
     "radial: radial distance expansion tests",

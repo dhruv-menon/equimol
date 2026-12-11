@@ -10,6 +10,7 @@ from equimol.adapters.protein import ProteinBackboneAdapter
 from equimol.data.types import GeometricBatch
 from equimol.graphs import backbone_atom_bond_graph
 from equimol.graphs import radius_graph
+from equimol.structure import RESIDUE_TYPES
 
 ProteinGraphType = Literal["backbone", "radius", "backbone_radius"]
 
@@ -21,7 +22,7 @@ class ProteinBackboneBatchConfig:
     graph: ProteinGraphType = "backbone_radius"
     radius: float = 8.0
     num_atom_types: int = 4
-    num_residue_types: int = 20
+    num_residue_types: int = len(RESIDUE_TYPES)
     use_residue_types: bool = False
     use_residue_index: bool = True
     use_edge_type: bool = True
