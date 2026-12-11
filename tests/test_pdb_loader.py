@@ -23,8 +23,9 @@ from pathlib import Path
 
 import pytest
 import torch
+from biotite.structure.io import pdb
 
-from equimol.io import load_pdb
+from equimol.io import load_pdb, save_pdb
 from equimol.structure import ATOM_NAMES, RESIDUE_TYPES, Structure
 
 pytestmark = pytest.mark.pdb
@@ -191,7 +192,11 @@ def test_only_the_first_model_is_read(tmp_path):
 def test_non_standard_residues_become_unk_and_unknown_atom_names_are_dropped(tmp_path):
     lines: list[str] = []
     _residue(lines, "ALA", ALA, "A", 10)
-    for name, xyz, element in [("N", (3.3, 1.6, 0.0), "N"), ("CA", (4.0, 2.9, 0.0), "C"), ("SE", (5.0, 4.0, 1.0), "SE")]:
+    for name, xyz, element in [
+        ("N", (3.3, 1.6, 0.0), "N"),
+        ("CA", (4.0, 2.9, 0.0), "C"),
+        ("SE", (5.0, 4.0, 1.0), "SE"),
+    ]:
         lines.append(_atom(len(lines) + 1, name, "MSE", "A", 11, xyz, element, record="HETATM"))
     s = load_pdb(_write(tmp_path, lines))
     assert s.num_atoms == 7  # SE is not in ATOM_NAMES
@@ -223,3 +228,91 @@ def test_a_file_without_protein_raises_value_error(tmp_path):
     lines = [_atom(1, "O", "HOH", "A", 1, (0.0, 0.0, 0.0), "O", record="HETATM")]
     with pytest.raises(ValueError, match="protein"):
         load_pdb(_write(tmp_path, lines))
+
+
+# ----- save_pdb ----------------------------------------------------------------------
+
+
+def _assert_same_protein(a: Structure, b: Structure) -> None:
+    assert torch.allclose(a.pos, b.pos, atol=1e-3)  # PDB stores 3 decimals
+    for field in ("z", "atom_name", "residue_index", "residue_type", "chain_id"):
+        assert torch.equal(getattr(a, field), getattr(b, field)), field
+
+
+def test_save_pdb_round_trips_through_load_pdb(dipeptide, tmp_path):
+    s = load_pdb(dipeptide)
+    out = tmp_path / "out.pdb"
+    save_pdb(s, out)
+    t = load_pdb(out)
+    _assert_same_protein(s, t)
+    assert _pairs(t) == _pairs(s)
+
+
+def test_save_pdb_round_trips_chains_and_unknown_residues(tmp_path):
+    lines: list[str] = []
+    _residue(lines, "ALA", ALA, "B", 1)
+    _residue(lines, "GLY", GLY, "A", 1, shift=10.0)
+    lines.append(_atom(len(lines) + 1, "N", "MSE", "A", 2, (20.0, 0.0, 0.0), "N", record="HETATM"))
+    lines.append(_atom(len(lines) + 1, "CA", "MSE", "A", 2, (21.5, 0.0, 0.0), "C", record="HETATM"))
+    s = load_pdb(_write(tmp_path, lines))
+    out = tmp_path / "out.pdb"
+    save_pdb(s, out)
+    _assert_same_protein(s, load_pdb(out))
+    assert s.chain_id.unique().tolist() == [0, 1]
+    assert s.residue_type[-1].item() == RESIDUE_TYPES.index("UNK")
+
+
+def test_save_pdb_writes_ca_only_structures(dipeptide, tmp_path):
+    s = load_pdb(dipeptide).ca_only()
+    out = tmp_path / "ca.pdb"
+    save_pdb(s, out)
+    t = load_pdb(out)
+    _assert_same_protein(s, t)
+    assert t.num_atoms == 2
+
+
+def test_save_pdb_writes_one_model_per_frame(dipeptide, tmp_path):
+    s = load_pdb(dipeptide)
+    frames = s.pos + torch.arange(3, dtype=torch.float32).view(3, 1, 1)  # [3, N, 3]
+    out = tmp_path / "ensemble.pdb"
+    save_pdb(s, out, frames=frames)
+
+    stack = pdb.PDBFile.read(out).get_structure()
+    assert stack.stack_depth() == 3
+    assert torch.allclose(torch.from_numpy(stack.coord), frames, atol=1e-3)
+    _assert_same_protein(load_pdb(out), s)  # load_pdb reads model 1 == frames[0] == s.pos
+
+
+def test_save_pdb_single_structure_writes_one_model(dipeptide, tmp_path):
+    out = tmp_path / "out.pdb"
+    save_pdb(load_pdb(dipeptide), out)
+    assert pdb.PDBFile.read(out).get_model_count() == 1
+
+
+def test_save_pdb_accepts_frames_that_require_grad(dipeptide, tmp_path):
+    s = load_pdb(dipeptide)
+    save_pdb(s, tmp_path / "out.pdb", frames=s.pos.unsqueeze(0).clone().requires_grad_())
+
+
+def test_save_pdb_accepts_str_and_creates_parent_dirs(dipeptide, tmp_path):
+    out = tmp_path / "nested" / "dir" / "out.pdb"
+    save_pdb(load_pdb(dipeptide), str(out))
+    assert out.is_file()
+
+
+@pytest.mark.parametrize("shape", [(9, 3), (2, 8, 3), (2, 9, 2)])
+def test_save_pdb_rejects_frames_of_the_wrong_shape(dipeptide, tmp_path, shape):
+    with pytest.raises(ValueError, match="frames"):
+        save_pdb(load_pdb(dipeptide), tmp_path / "out.pdb", frames=torch.zeros(shape))
+
+
+def test_save_pdb_rejects_non_protein(tmp_path):
+    with pytest.raises(ValueError, match="protein"):
+        save_pdb(Structure(pos=torch.zeros(2, 3), z=torch.tensor([6, 8])), tmp_path / "out.pdb")
+
+
+def test_save_pdb_rejects_unsupported_elements(dipeptide, tmp_path):
+    s = load_pdb(dipeptide)
+    s = Structure(**{**s.__dict__, "z": torch.full_like(s.z, 34)})  # selenium
+    with pytest.raises(ValueError, match="34"):
+        save_pdb(s, tmp_path / "out.pdb")

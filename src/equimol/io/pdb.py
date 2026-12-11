@@ -49,6 +49,53 @@ def load_pdb(path: str | Path) -> Structure:
     )
 
 
+# PDB chain IDs are one character; chain_id codes map onto these in order.
+_CHAIN_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+_ELEMENT = {z: element for element, z in _ATOMIC_NUMBER.items()}
+
+
+def save_pdb(structure: Structure, path: str | Path, frames: torch.Tensor | None = None) -> None:
+    """Write a protein Structure to a PDB file; the inverse of load_pdb.
+
+    With ``frames`` ([M, N, 3]), writes M models that share ``structure``'s topology, e.g. an
+    ensemble of sampled conformations; ``structure.pos`` is then ignored. Without it, writes
+    ``structure.pos`` as a single model.
+
+    Residues are numbered ``residue_index + 1`` and chains lettered A, B, ... from ``chain_id``,
+    so a round trip keeps atoms, residues and chain grouping but not the original file's labels.
+    Bonds are not written: readers rebuild them from residue templates, as load_pdb does.
+
+    Raises:
+        ValueError: if ``structure`` is not a protein, ``frames`` has the wrong shape, an atom's
+            element is not C, N, O or S, or there are more chains than PDB chain IDs.
+    """
+    if not structure.is_protein:
+        raise ValueError("save_pdb needs a protein Structure")
+    n = structure.num_atoms
+    coords = structure.pos.unsqueeze(0) if frames is None else frames
+    if coords.ndim != 3 or coords.shape[1:] != (n, 3):
+        raise ValueError(f"frames must have shape [M, {n}, 3], got {tuple(coords.shape)}")
+    if n and int(structure.chain_id.max()) >= len(_CHAIN_LETTERS):
+        raise ValueError(f"PDB supports at most {len(_CHAIN_LETTERS)} chains")
+    unknown = set(structure.z.tolist()) - _ELEMENT.keys()
+    if unknown:
+        raise ValueError(f"save_pdb writes C, N, O and S atoms only, got atomic numbers {sorted(unknown)}")
+
+    atoms = struc.AtomArrayStack(coords.shape[0], n)
+    atoms.coord = coords.detach().cpu().numpy().astype(np.float32)
+    atoms.atom_name = np.array(ATOM_NAMES)[structure.atom_name.cpu().numpy()]
+    atoms.res_name = np.array(RESIDUE_TYPES)[structure.residue_type.cpu().numpy()]
+    atoms.res_id = structure.residue_index.cpu().numpy() + 1
+    atoms.chain_id = np.array(list(_CHAIN_LETTERS))[structure.chain_id.cpu().numpy()]
+    atoms.element = np.array([_ELEMENT[z] for z in structure.z.tolist()], dtype="U2")
+    atoms.hetero = np.zeros(n, dtype=bool)
+
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    file = pdb.PDBFile()
+    file.set_structure(atoms if frames is not None else atoms[0])
+    file.write(path)
+
+
 def write_backbone_pdb(
     path: str | Path,
     coordinates: torch.Tensor,
