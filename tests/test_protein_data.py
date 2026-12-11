@@ -32,7 +32,7 @@ def test_prepare_protein_backbone_batch_builds_atom_major_graph():
         radial_basis=build_radial_basis(num_basis=4, cutoff=100.0),
     )
 
-    assert batch.h.shape == torch.Size([16, 25])
+    assert batch.h.shape == torch.Size([16, 26])  # 4 atom types + 21 residue types (incl. UNK) + 1 index
     assert batch.x.shape == torch.Size([16, 3])
     assert torch.equal(batch.x, coordinates.reshape(-1, 3))
     assert torch.equal(

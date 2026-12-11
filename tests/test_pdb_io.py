@@ -1,10 +1,13 @@
-import pytest
 import torch
 
-from equimol.io import read_backbone_pdb, write_backbone_pdb
+from equimol.adapters import structure_to_backbone
+from equimol.io import load_pdb, write_backbone_pdb
+from equimol.structure import RESIDUE_TYPES
+
+ALA, GLY = RESIDUE_TYPES.index("ALA"), RESIDUE_TYPES.index("GLY")
 
 
-def test_read_backbone_pdb_parses_backbone_atoms(tmp_path):
+def test_load_pdb_backbone_parses_backbone_atoms(tmp_path):
     pdb = tmp_path / "backbone.pdb"
     pdb.write_text(
         "\n".join(
@@ -24,39 +27,39 @@ def test_read_backbone_pdb_parses_backbone_atoms(tmp_path):
         + "\n"
     )
 
-    out = read_backbone_pdb(pdb)
+    out = structure_to_backbone(load_pdb(pdb))
 
     assert out["coordinates"].shape == torch.Size([2, 4, 3])
     assert out["atom_mask"].shape == torch.Size([2, 4])
-    assert torch.equal(out["residue_types"], torch.tensor([0, 7]))
-    assert torch.equal(out["residue_index"], torch.tensor([7, 8]))
+    assert torch.equal(out["residue_types"], torch.tensor([ALA, GLY]))
+    assert torch.equal(out["residue_index"], torch.tensor([0, 1]))  # contiguous, not the file's 7, 8
     assert torch.allclose(out["coordinates"][0, 1], torch.tensor([14.0, 15.0, 16.0]))
     assert torch.equal(out["atom_mask"][0], torch.tensor([True, True, True, True]))
     assert torch.equal(out["atom_mask"][1], torch.tensor([True, True, True, False]))
-
-
-def test_read_backbone_pdb_rejects_missing_file(tmp_path):
-    with pytest.raises(ValueError, match="does not exist"):
-        read_backbone_pdb(tmp_path / "missing.pdb")
 
 
 def test_write_backbone_pdb_roundtrips_backbone_atoms(tmp_path):
     path = tmp_path / "generated.pdb"
     coordinates = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3)
     atom_mask = torch.tensor([[1, 1, 1, 1], [1, 1, 1, 0]], dtype=torch.bool)
-    residue_types = torch.tensor([0, 7])
-    residue_index = torch.tensor([10, 11])
+    residue_types = torch.tensor([ALA, GLY])
 
     write_backbone_pdb(
         path,
         coordinates,
         atom_mask=atom_mask,
         residue_types=residue_types,
-        residue_index=residue_index,
+        residue_index=torch.tensor([10, 11]),
     )
-    out = read_backbone_pdb(path)
+    out = structure_to_backbone(load_pdb(path))
 
     assert torch.allclose(out["coordinates"], coordinates.masked_fill(~atom_mask.unsqueeze(-1), 0.0))
     assert torch.equal(out["atom_mask"], atom_mask)
     assert torch.equal(out["residue_types"], residue_types)
-    assert torch.equal(out["residue_index"], residue_index)
+    assert torch.equal(out["residue_index"], torch.tensor([0, 1]))
+
+
+def test_write_backbone_pdb_writes_unknown_residues_as_unk(tmp_path):
+    path = tmp_path / "unk.pdb"
+    write_backbone_pdb(path, torch.zeros(1, 4, 3), residue_types=torch.tensor([RESIDUE_TYPES.index("UNK")]))
+    assert " UNK " in path.read_text()

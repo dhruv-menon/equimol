@@ -24,7 +24,8 @@ from equimol.diffusion import (
     linear_beta_schedule,
     q_sample_coordinates,
 )
-from equimol.io import read_backbone_pdb
+from equimol.adapters import structure_to_backbone
+from equimol.io import load_pdb
 from equimol.layers import GaussianRadialBasis
 from equimol.models import EGNNCoordinateDenoiser, VectorEGNNCoordinateDenoiser
 
@@ -41,7 +42,7 @@ class BackbonePDBDataset(Dataset):
         skipped = 0
         for path in paths:
             try:
-                read_backbone_pdb(path)
+                load_pdb(path)
             except ValueError:
                 skipped += 1
                 continue
@@ -59,7 +60,7 @@ class BackbonePDBDataset(Dataset):
         return len(self.paths)
 
     def __getitem__(self, idx: int):
-        return read_backbone_pdb(self.paths[idx])
+        return structure_to_backbone(load_pdb(self.paths[idx]))
 
 def set_seed(seed: int) -> None:
     torch.manual_seed(seed)

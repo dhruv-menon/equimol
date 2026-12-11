@@ -2,118 +2,48 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import biotite.structure as struc
+import numpy as np
 import torch
+from biotite.structure.io import pdb
 
-BACKBONE_ATOMS = ("N", "CA", "C", "O")
-BACKBONE_ATOM_TO_SLOT = {atom: idx for idx, atom in enumerate(BACKBONE_ATOMS)}
+from equimol.adapters.protein import BACKBONE_ATOMS
+from equimol.structure import ATOM_NAMES, RESIDUE_TYPES, UNK, Structure
 
-RESIDUE_TO_ID = {
-    "ALA": 0,
-    "ARG": 1,
-    "ASN": 2,
-    "ASP": 3,
-    "CYS": 4,
-    "GLN": 5,
-    "GLU": 6,
-    "GLY": 7,
-    "HIS": 8,
-    "ILE": 9,
-    "LEU": 10,
-    "LYS": 11,
-    "MET": 12,
-    "PHE": 13,
-    "PRO": 14,
-    "SER": 15,
-    "THR": 16,
-    "TRP": 17,
-    "TYR": 18,
-    "VAL": 19,
-}
-
-ID_TO_RESIDUE = {idx: residue for residue, idx in RESIDUE_TO_ID.items()}
+_ATOM_CODE = {name: i for i, name in enumerate(ATOM_NAMES)}
+_RESIDUE_CODE = {name: i for i, name in enumerate(RESIDUE_TYPES)}
 
 
-def read_backbone_pdb(path: str | Path) -> dict[str, torch.Tensor]:
-    """Read N, CA, C, O ATOM records from a PDB file.
+def load_pdb(path: str | Path) -> Structure:
+    """Read the first model of a PDB file as an all-heavy-atom protein Structure.
 
-    Returns:
-        coordinates: [R, 4, 3]
-        atom_mask: [R, 4]
-        residue_types: [R]
-        residue_index: [R]
+    Keeps amino-acid atoms whose names are in ATOM_NAMES (used AF37, so hydrogens, waters and
+    ligands are dropped) and the highest-occupancy alt-loc. Bonds come from Biotite's
+    residue templates and are stored in both directions. Residues outside the 20
+    standard ones (e.g. MSE) become UNK.
     """
-    path = Path(path)
-    if not path.is_file():
-        raise ValueError(f"Path specified: {path} does not exist")
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"no PDB file at {path}")
+    atoms = pdb.PDBFile.read(path).get_structure(model=1, altloc="occupancy", include_bonds=True)
+    atoms = atoms[struc.filter_amino_acids(atoms) & np.isin(atoms.atom_name, ATOM_NAMES)]
+    if atoms.array_length() == 0:
+        raise ValueError(f"no protein atoms found in {path}")
 
-    residues: dict[tuple[str, int, str], dict] = {}
+    atom_ids = np.arange(atoms.array_length())
+    ij = torch.from_numpy(atoms.bonds.as_array()[:, :2].T.astype(np.int64))  # [2, B]
 
-    with path.open("r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, start=1):
-            if line[0:6].strip() != "ATOM":
-                continue
+    def long(values) -> torch.Tensor:
+        return torch.as_tensor(np.asarray(values), dtype=torch.long)
 
-            atom_name = line[12:16].strip()
-            if atom_name not in BACKBONE_ATOM_TO_SLOT:
-                continue
-
-            altloc = line[16:17]
-            if altloc not in (" ", "A"):
-                continue
-
-            resname = line[17:20].strip().upper()
-            if resname not in RESIDUE_TO_ID:
-                raise ValueError(f"Unsupported residue {resname!r} on line {line_number}")
-
-            chain_id = line[21:22].strip()
-            insertion_code = line[26:27].strip()
-            try:
-                residue_number = int(line[22:26])
-                xyz = [
-                    float(line[30:38]),
-                    float(line[38:46]),
-                    float(line[46:54]),
-                ]
-            except ValueError as exc:
-                raise ValueError(f"Invalid PDB coordinate fields on line {line_number}") from exc
-
-            key = (chain_id, residue_number, insertion_code)
-            if key not in residues:
-                residues[key] = {
-                    "resname": resname,
-                    "residue_number": residue_number,
-                    "coordinates": torch.zeros((4, 3), dtype=torch.float32),
-                    "atom_mask": torch.zeros(4, dtype=torch.bool),
-                }
-
-            slot = BACKBONE_ATOM_TO_SLOT[atom_name]
-            if residues[key]["atom_mask"][slot]:
-                continue
-            residues[key]["coordinates"][slot] = torch.tensor(xyz, dtype=torch.float32)
-            residues[key]["atom_mask"][slot] = True
-
-    if not residues:
-        raise ValueError(f"No backbone ATOM records found in {path}")
-
-    residue_values = list(residues.values())
-    return {
-        "coordinates": torch.stack(
-            [residue["coordinates"] for residue in residue_values],
-            dim=0,
-        ),
-        "atom_mask": torch.stack(
-            [residue["atom_mask"] for residue in residue_values],
-            dim=0,
-        ),
-        "residue_types": torch.tensor(
-            [RESIDUE_TO_ID[residue["resname"]] for residue in residue_values],
-            dtype=torch.long,
-        ),
-        "residue_index": torch.tensor(
-            [residue["residue_number"] for residue in residue_values],
-            dtype=torch.long,
-        ),
-    }
+    return Structure(
+        pos=torch.from_numpy(atoms.coord).float(),
+        z=long(struc.info.atomic_number(atoms.element)),
+        bond_index=torch.cat([ij, ij.flip(0)], dim=1),  # [2, 2B]
+        atom_name=long([_ATOM_CODE[name] for name in atoms.atom_name]),
+        residue_index=long(struc.get_residue_positions(atoms, atom_ids)),
+        residue_type=long([_RESIDUE_CODE.get(name, UNK) for name in atoms.res_name]),
+        chain_id=long(struc.get_chain_positions(atoms, atom_ids)),
+    )
 
 
 def write_backbone_pdb(
@@ -124,7 +54,10 @@ def write_backbone_pdb(
     residue_index: torch.Tensor | None = None,
     chain_id: str = "A",
 ) -> None:
-    """Write backbone coordinates to a PDB file."""
+    """Write [R, 4, 3] backbone coordinates (N, CA, C, O) to a PDB file.
+
+    ``residue_types`` are codes into RESIDUE_TYPES (default GLY); masked-out atoms are skipped.
+    """
     path = Path(path)
 
     if coordinates.ndim != 3 or coordinates.shape[1:] != (4, 3):
@@ -143,7 +76,7 @@ def write_backbone_pdb(
             raise ValueError(f"atom_mask must have shape [{num_residues}, 4]")
 
     if residue_types is None:
-        residue_types = torch.full((num_residues,), RESIDUE_TO_ID["GLY"], dtype=torch.long)
+        residue_types = torch.full((num_residues,), RESIDUE_TYPES.index("GLY"), dtype=torch.long)
     else:
         residue_types = torch.as_tensor(residue_types, dtype=torch.long)
         if residue_types.shape != (num_residues,):
@@ -166,7 +99,7 @@ def write_backbone_pdb(
 
     for residue_i in range(num_residues):
         res_id = int(residue_types[residue_i].item())
-        resname = ID_TO_RESIDUE.get(res_id, "GLY")
+        resname = RESIDUE_TYPES[res_id] if 0 <= res_id < len(RESIDUE_TYPES) else "UNK"
         resid = int(residue_index[residue_i].item())
 
         for atom_i, atom_name in enumerate(BACKBONE_ATOMS):

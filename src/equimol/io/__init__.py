@@ -1,8 +1,8 @@
 """Protein and molecule file I/O helpers."""
 
-from .pdb import read_backbone_pdb, write_backbone_pdb
+from .pdb import load_pdb, write_backbone_pdb
 
 __all__ = [
-    "read_backbone_pdb",
+    "load_pdb",
     "write_backbone_pdb",
 ]

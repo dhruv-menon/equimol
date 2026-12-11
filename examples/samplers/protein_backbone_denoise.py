@@ -25,7 +25,8 @@ from equimol.diffusion import (
     p_sample_coordinates_step,
     q_sample_coordinates,
 )
-from equimol.io import read_backbone_pdb, write_backbone_pdb
+from equimol.adapters import structure_to_backbone
+from equimol.io import load_pdb, write_backbone_pdb
 from equimol.layers import GaussianRadialBasis
 from equimol.visualization import save_backbone_trajectory_gif
 
@@ -297,7 +298,7 @@ def main(argv=None) -> None:
             f"noise_timestep must be in [0, {schedule.betas.numel() - 1}], got {args.noise_timestep}"
         )
 
-    data = read_backbone_pdb(args.input)
+    data = structure_to_backbone(load_pdb(args.input))
     data = {
         key: value.to(device) if torch.is_tensor(value) else value
         for key, value in data.items()

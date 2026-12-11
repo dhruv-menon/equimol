@@ -20,6 +20,15 @@ ATOM_NAMES: tuple[str, ...] = (
 )  # fmt: skip
 CA = ATOM_NAMES.index("CA")
 
+# The 20 standard residues in alphabetical order (AlphaFold's order), then UNK for any
+# other residue; protein `residue_type` codes index into this tuple.
+RESIDUE_TYPES: tuple[str, ...] = (
+    "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
+    "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
+    "UNK",
+)  # fmt: skip
+UNK = RESIDUE_TYPES.index("UNK")
+
 PROTEIN_FIELDS = ("atom_name", "residue_index", "residue_type", "chain_id")
 
 _INT_DTYPES = frozenset({torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64})
