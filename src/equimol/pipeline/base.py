@@ -10,7 +10,7 @@
 # Copyright (c) 2026 Dhruv Menon
 # --------------------------------------------------------
 
-"""The three interfaces every inductive bias in the zoo is built from.
+"""The three interfaces every inductive bias is built from.
 
 A GraphPipeline combines one GraphBuilder (which nodes are connected) with NodeFeaturizers
 (what each node looks like) and EdgeFeaturizers (what each edge looks like):
