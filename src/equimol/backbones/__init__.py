@@ -12,6 +12,8 @@
 
 """Equivariant backbones: one contract, many architectures. See equimol.backbones.base."""
 
+# Importing each model module registers it.
+from . import egnn  # noqa: F401
 from .base import SYMMETRIES, Backbone, BackboneOutput
 from .registry import available, build, register
 
