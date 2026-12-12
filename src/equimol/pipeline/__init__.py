@@ -10,7 +10,7 @@
 # Copyright (c) 2026 Dhruv Menon
 # --------------------------------------------------------
 
-"""Inductive biases for the model zoo: StructureBatch -> GraphBatch."""
+"""Inductive biases for the backbones: StructureBatch -> GraphBatch."""
 
 from .base import EdgeFeaturizer, GraphBuilder, NodeFeaturizer
 from .builders import KNNBuilder, RadiusBuilder
