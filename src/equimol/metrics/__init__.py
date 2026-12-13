@@ -12,6 +12,6 @@
 
 """Evaluation metrics. Pure functions on tensors: no models, no datasets."""
 
-from .ensemble import pairwise_rmsd, rmsf, rmsf_correlation
+from .ensemble import pairwise_rmsd, pca_projection, pca_w2, rmsf, rmsf_correlation
 
-__all__ = ["pairwise_rmsd", "rmsf", "rmsf_correlation"]
+__all__ = ["pairwise_rmsd", "pca_projection", "pca_w2", "rmsf", "rmsf_correlation"]
