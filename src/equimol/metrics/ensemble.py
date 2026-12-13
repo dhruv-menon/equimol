@@ -38,6 +38,12 @@ def _check_ensemble(ensemble: torch.Tensor, min_frames: int = 2) -> None:
         raise ValueError(f"Expected at least {min_frames} frames, got {ensemble.shape[0]}")
 
 
+def _check_same_residues(a: torch.Tensor, b: torch.Tensor) -> None:
+    """Raise ValueError unless two ensembles describe the same residues in the same order."""
+    if a.shape[1:] != b.shape[1:]:
+        raise ValueError(f"Ensembles must have the same residues, got {tuple(a.shape)} and {tuple(b.shape)}")
+
+
 def pairwise_rmsd(ensemble: torch.Tensor) -> torch.Tensor:
     """Return the mean aligned RMSD over all distinct frame pairs (a scalar measure of spread).
 
@@ -67,10 +73,7 @@ def rmsf_correlation(ensemble: torch.Tensor, reference_ensemble: torch.Tensor, t
     Frame counts may differ; residue counts must match. Returns nan if either profile is constant
     (standard deviation below ``tol`` Å), since r is undefined there.
     """
-    if ensemble.shape[1:] != reference_ensemble.shape[1:]:
-        raise ValueError(
-            f"Ensembles must have the same residues, got {tuple(ensemble.shape)} and {tuple(reference_ensemble.shape)}"
-        )
+    _check_same_residues(ensemble, reference_ensemble)
     a = rmsf(ensemble)
     b = rmsf(reference_ensemble)
     if a.std() < tol or b.std() < tol:
@@ -84,36 +87,23 @@ def pca_projection(
     basis_ensemble: torch.Tensor,
     num_components: int = 2,
 ) -> torch.Tensor:
-    """Project ``ensemble`` onto the first principal components of ``basis_ensemble``.
+    """Project ensemble [M, N, 3] onto the top components of basis_ensemble [K, N, 3] -> [M, num_components].
 
-    Shapes:
-        - ensemble: [M, N, 3]; basis_ensemble: [K, N, 3] with the same N; output: [M, num_components]
-
-    Contract:
-        - Both are flattened to [frames, 3N]. The basis is centred on its own mean, and that
-          same mean is subtracted from ``ensemble``, so the two land in one coordinate system.
-        - Invariant to the order of frames; NOT invariant to rotation, so callers align first.
-
-    Note:
-        - Components carry an arbitrary sign, so anything built on this must not depend on it
-          (W2 between two clouds in the same basis does not).
-        - ``num_components`` is capped at min(K, 3N), the number of singular vectors available.
+    Both are centred on the basis mean, so the offset between them survives. Callers align first:
+    this is not rotation invariant. Component signs are arbitrary, so anything built on this must
+    not depend on them.
     """
-    if ensemble.shape[1:] != basis_ensemble.shape[1:]:
-        raise ValueError(
-            f"Ensembles must have the same residues, got {tuple(ensemble.shape)} and {tuple(basis_ensemble.shape)}"
-        )
+    _check_same_residues(ensemble, basis_ensemble)
     flat = ensemble.reshape(len(ensemble), -1)
     basis_flat = basis_ensemble.reshape(len(basis_ensemble), -1)
 
-    available = min(basis_flat.shape)  # Vh has min(K, 3N) rows with full_matrices=False
-    if not 1 <= num_components <= available:
-        raise ValueError(f"num_components must be in [1, {available}], got {num_components}")
+    max_components = min(basis_flat.shape)  # rows of vh with full_matrices=False
+    if not 1 <= num_components <= max_components:
+        raise ValueError(f"num_components must be in [1, {max_components}], got {num_components}")
 
-    mean = basis_flat.mean(dim=0)  # [3N], one mean per coordinate
+    mean = basis_flat.mean(dim=0)  # [3N], one per coordinate
     _, _, vh = torch.linalg.svd(basis_flat - mean, full_matrices=False)
-    components = vh[:num_components]  # [num_components, 3N]
-    return (flat - mean) @ components.mT
+    return (flat - mean) @ vh[:num_components].mT
 
 
 def pca_w2(
@@ -122,42 +112,29 @@ def pca_w2(
     fit: PCAW2FIT,
     num_components: int = 2,
 ) -> torch.Tensor:
-    """Return the 2-Wasserstein distance between two ensembles in a shared PCA subspace.
+    """Return the 2-Wasserstein distance (Å) between two ensembles in a shared PCA subspace.
 
-    This is the metric that tests conformational *structure* rather than spread: an ensemble
-    of isotropic noise with the right RMSF scores well on pairwise RMSD and badly here.
+    Takes ensemble [M, N, 3] and reference [K, N, 3]; M and K may differ, N must match.
 
-    Shapes:
-        - ensemble: [M, N, 3]; reference: [K, N, 3] with matching N; output: scalar (Å)
+    Unlike pairwise RMSD, this tests conformational structure rather than spread: isotropic noise
+    with the right RMSF scores well there and badly here.
 
-    Args:
-        fit: which frames define the subspace.
-            "reference" - PCA on the reference ensemble alone (AlphaFlow's "MD PCA W2").
-            "joint" - PCA on an equal-weight pool of both (AlphaFlow's "Joint PCA W2").
-              Each ensemble contributes its own covariance regardless of M vs K, so the one
-              with more frames does not decide the components on its own.
+    ``fit`` picks the subspace: "reference" uses the reference alone (AlphaFlow's "MD PCA W2"),
+    "joint" an equal-weight pool of both ("Joint PCA W2"), which is symmetric in the two ensembles
+    where "reference" is not. Both must already be aligned (docs/evaluation-protocol.md §5).
 
-    Contract:
-        - Raises ValueError for an unknown ``fit``, mismatched N, or too few frames.
-        - Symmetric in its two ensembles when fit="joint"; not when fit="reference".
-        - Both ensembles must already be aligned (see docs/evaluation-protocol.md §5).
-
-    The distance is the Bures-Wasserstein (Gaussian) closed form on the projected clouds,
-    which is what the ensemble papers report; an empirical optimal-transport solve would be a
-    different metric and would not reproduce their numbers.
+    The distance is the Bures-Wasserstein (Gaussian) closed form, which is what the ensemble papers
+    report; an empirical optimal-transport solve is a different metric and will not match them.
     """
     _check_ensemble(ensemble)
     _check_ensemble(reference)
-    if ensemble.shape[1:] != reference.shape[1:]:
-        raise ValueError(
-            f"Ensembles must have the same residues, got {tuple(ensemble.shape)} and {tuple(reference.shape)}"
-        )
+    _check_same_residues(ensemble, reference)
 
     if fit == "reference":
         basis = reference
     elif fit == "joint":
-        # Scale each block by 1/sqrt(frames) so both contribute their own covariance to the
-        # basis: otherwise the ensemble with more frames dictates the components on its own.
+        # 1/sqrt(frames) makes each block contribute its own covariance: without it the
+        # ensemble with more frames decides the components on its own.
         centred_reference = (reference - reference.mean(dim=0)) / math.sqrt(len(reference))
         centred_ensemble = (ensemble - ensemble.mean(dim=0)) / math.sqrt(len(ensemble))
         basis = torch.cat([centred_reference, centred_ensemble])
@@ -166,11 +143,10 @@ def pca_w2(
 
     projected_reference = pca_projection(reference, basis, num_components)
     projected_ensemble = pca_projection(ensemble, basis, num_components)
-    # Bures-Wasserstein: the Gaussian closed form, which is what the ensemble papers report.
     distance = bures_wasserstein_distance(
         projected_ensemble.mean(dim=0),
         projected_reference.mean(dim=0),
         projected_ensemble.mT.cov(),
         projected_reference.mT.cov(),
     )
-    return distance.reshape(())  # POT returns [1]; every other metric here returns a scalar
+    return distance.reshape(())  # POT returns [1]; the other metrics return scalars
