@@ -4,7 +4,9 @@ How equimol scores a predicted ensemble of protein conformations against a molec
 reference. This document is the contract: once frozen, numbers produced under it are comparable
 across models and across papers. Changes bump the version.
 
-Status: **v1, frozen 2026-12-12.** Deferred items are listed at the end and must not be added
+Status: **v1, frozen 2026-12-12**, with §6.1 (PCA W2 conventions) added 2026-12-13 after
+reading AlphaFlow's analysis script; it documents conventions rather than changing any, so v1
+numbers stand. Deferred items are listed at the end and must not be added
 to v1 silently.
 
 ## 1. Task
@@ -62,12 +64,39 @@ Per target, then aggregated across targets as described in §7.
 | Cα RMSF | Per-residue root-mean-square fluctuation about the mean position, after superposition. | Closer to the reference is better |
 | Per-target RMSF r | Pearson r between predicted and reference RMSF profiles within a target, then aggregated. Does the model know which residues move? | Higher |
 | Global RMSF r | Pearson r over all residues of all targets pooled. | Higher |
-| MD PCA W2 | 2-Wasserstein distance between the two ensembles projected onto the first two principal components, **PCA fit on the reference ensemble alone**. | Lower |
+| MD PCA W2 | 2-Wasserstein distance between the two ensembles projected onto the first two principal components, **PCA fit on the reference ensemble alone**, divided by sqrt(N). | Lower |
 | Joint PCA W2 | Same, with **PCA fit on an equal-weight pool** of reference and predicted frames. | Lower |
 | Runtime | Wall-clock seconds to produce one 250-conformation ensemble, with the hardware stated. | Lower |
 
 Both PCA variants are reported. They answer different questions, and papers differ in which
 they quote, so quoting only one invites mismatched comparisons.
+
+### 6.1 PCA W2 conventions (added 2026-12-13, after reading AlphaFlow's script)
+
+Earlier versions of this document implied the PCA W2 metrics here *are* AlphaFlow's. They are
+not. Their `scripts/analyze_ensembles.py` differs in four ways, and anyone comparing numbers
+needs all four:
+
+| | AlphaFlow | This protocol |
+| --- | --- | --- |
+| Scale | `distmat ** 0.5 / n_atoms ** 0.5 * 10` | divided by sqrt(N); the ×10 is their nm→Å, we are already in Å |
+| W2 estimator | exact optimal transport (`linear_sum_assignment`) | Bures–Wasserstein closed form (`estimator="empirical"` reproduces theirs) |
+| Reference | R1+R2+R3 pooled, resampled to M frames with seed 137 | **R1 only** (see §4), so R2+R3 stay free for the ceiling |
+| Joint basis | 50/50 by frame count, via resampling | reweighted by 1/sqrt(frames), which needs no seed |
+
+The scale factor was the whole of an apparent 60× disagreement; with it, the two estimators
+agree to ~1% on real data when ensembles are far apart (3.224 vs 3.190 on 5znj_A).
+
+**The estimators diverge when ensembles are close, and that is why the default is Gaussian.**
+Scoring a 250-frame subsample of a trajectory against the trajectory it came from should give
+zero. On 5znj_A the Gaussian form gives 0.045; the empirical solve gives 0.353, which is pure
+sample-size bias. A metric with a floor that large cannot separate a good model from a perfect
+one at M = 250, so `estimator="empirical"` is for reproducing published tables only, never for
+scoring. Any empirical number must be quoted with its M.
+
+Because the reference here is R1 alone, these numbers are **not** directly comparable to
+AlphaFlow's table; on 5znj_A the pooled reference gives 2.772 against R1's 3.224, a 15% gap.
+That is a deliberate trade: comparability for a ceiling.
 
 A profile with no variance makes Pearson r undefined; those targets report `nan` and are
 excluded from the aggregate, with the count of exclusions reported.
@@ -84,9 +113,13 @@ excluded from the aggregate, with the count of exclusions reported.
 
 A score means nothing without the range it sits in. Every results table includes:
 
-- **Ceiling — MD vs MD.** Two disjoint halves of the reference frames, or two different
-  replicates, scored against each other. This is the best a perfect model could achieve under
-  finite sampling, and it is not zero.
+- **Ceiling — MD vs MD.** Replicate 1 against replicates 2 and 3 pooled, each side subsampled to
+  the same frame count (`AtlasTarget.ceiling_pair`). This is the best a perfect model could
+  achieve under finite sampling, and it is not zero. Measured on 5znj_A: pairwise RMSD 3.74 Å,
+  RMSF r **0.82**, MD PCA W2 1.108, Joint PCA W2 1.028. The RMSF figure is the cautionary one —
+  AlphaFlow reports 0.90 against a single replicate, i.e. *above* the agreement between two runs
+  of the same simulation, which is only possible because one replicate is not a converged
+  estimate of the truth.
 - **Floor 1 — the input structure, repeated.** 250 identical copies of the starting structure.
   Pairwise RMSD and RMSF are 0, which shows what a collapsed model looks like.
 - **Floor 2 — the input structure plus isotropic Gaussian noise,** with σ chosen so the mean

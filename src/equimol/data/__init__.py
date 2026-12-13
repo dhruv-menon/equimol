@@ -12,6 +12,18 @@
 
 """Geometric data objects."""
 
+from .atlas import (
+    ARCHIVE,
+    ATLAS_API,
+    AtlasTarget,
+    EQUILIBRATION_PS,
+    NUM_REPLICATES,
+    download_target,
+    load_target,
+    load_test_set,
+    read_replicates,
+    test_targets,
+)
 from .md17 import (
     KCAL_MOL_TO_MEV,
     MD17_MOLECULES,
@@ -38,6 +50,11 @@ from .protein import (
 from .types import GeometricBatch
 
 __all__ = [
+    "ARCHIVE",
+    "ATLAS_API",
+    "AtlasTarget",
+    "download_target",
+    "EQUILIBRATION_PS",
     "GeometricBatch",
     "KCAL_MOL_TO_MEV",
     "MD17_MOLECULES",
@@ -49,11 +66,16 @@ __all__ = [
     "get_qm9_target_index",
     "load_qm9",
     "load_rmd17",
+    "load_target",
+    "load_test_set",
     "prepare_md17_batch",
     "prepare_protein_backbone_batch",
+    "NUM_REPLICATES",
     "prepare_qm9_batch",
     "ProteinBackboneBatchConfig",
+    "read_replicates",
     "read_rmd17_split",
     "split_qm9",
     "split_rmd17",
+    "test_targets",
 ]

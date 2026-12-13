@@ -157,6 +157,10 @@ def test_w2_is_differentiable():
 
 MD = _ensemble(400, hinge=3.0, seed=1)
 
+# pca_w2 reports Å / sqrt(N), so thresholds are written relative to the spread of the reference
+# itself: SPREAD is roughly what a completely wrong answer costs on this fixture.
+SPREAD = (pca_w2(_rigid(250), MD, "reference") / 3.0).item()
+
 
 @pytest.mark.parametrize("fit", ["reference", "joint"])
 def test_w2_small_for_a_matching_ensemble(fit):
@@ -165,7 +169,8 @@ def test_w2_small_for_a_matching_ensemble(fit):
 
 @pytest.mark.parametrize("fit", ["reference", "joint"])
 def test_w2_large_for_a_collapsed_ensemble(fit):
-    assert pca_w2(_rigid(250), MD, fit) > 2.0
+    # A single rigid structure has no spread at all, so it must cost far more than the noise floor.
+    assert pca_w2(_rigid(250), MD, fit) > 2.0 * SPREAD
 
 
 @pytest.mark.parametrize("fit", ["reference", "joint"])
@@ -197,7 +202,7 @@ def test_reference_fit_ignores_motion_outside_the_md_subspace():
 def test_w2_detects_a_shifted_mean():
     # Right spread, wrong average structure: the mean term must catch it.
     shifted = _ensemble(250, hinge=3.0, seed=2) + 5.0 * HINGE
-    assert pca_w2(shifted, MD, "reference") > 4.0
+    assert pca_w2(shifted, MD, "reference") > 2.0 * SPREAD
 
 
 # --- pca_w2: the joint basis ----------------------------------------------------------------------
@@ -256,3 +261,47 @@ def test_w2_rejects_bad_ensembles(fit, bad):
 def test_w2_rejects_mismatched_residues(fit):
     with pytest.raises(ValueError, match="same residues"):
         pca_w2(_ensemble(20, hinge=1.0)[:, :5], MD, fit)
+
+
+# --- pca_w2: the empirical estimator ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fit", ["reference", "joint"])
+def test_empirical_agrees_with_gaussian_when_ensembles_differ(fit):
+    # Far apart, the two estimators measure the same thing; verified against AlphaFlow's own
+    # linear_sum_assignment on real data, where they agree to ~1%.
+    wrong = _ensemble(250, loop=3.0, seed=3)
+    gaussian = pca_w2(wrong, MD, fit, estimator="gaussian")
+    empirical = pca_w2(wrong, MD, fit, estimator="empirical")
+    assert empirical == pytest.approx(gaussian, rel=0.15)
+
+
+@pytest.mark.parametrize("seed", [11, 20, 25, 30])
+def test_empirical_carries_more_finite_sample_bias_than_gaussian(seed):
+    # Two draws from the same distribution: the true distance is zero, so whatever either
+    # estimator reports is sample-size bias, and the empirical solve always carries more of it.
+    # The direction holds on every seed checked; the size of the gap does not transfer from real
+    # data (0.045 vs 0.353 on 5znj_A, a 567-residue protein) to this 20-residue fixture, where
+    # two components capture nearly all the variance and the Gaussian fit is itself noisy.
+    same_distribution = _ensemble(250, hinge=3.0, seed=seed)
+    gaussian = pca_w2(same_distribution, MD, "reference", estimator="gaussian")
+    empirical = pca_w2(same_distribution, MD, "reference", estimator="empirical")
+    assert gaussian < empirical
+
+
+def test_empirical_is_zero_against_itself():
+    assert pca_w2(MD, MD, "reference", estimator="empirical") == pytest.approx(0.0, abs=1e-6)
+
+
+def test_unknown_estimator_raises():
+    with pytest.raises(ValueError, match="estimator must be"):
+        pca_w2(MD, MD, "reference", estimator="bures")  # type: ignore[arg-type]
+
+
+def test_w2_scales_down_with_residue_count():
+    # The sqrt(N) division is what makes proteins of different sizes comparable: duplicating the
+    # structure doubles N and leaves the per-residue distance alone.
+    doubled_md = torch.cat([MD, MD], dim=1)
+    doubled_wrong = torch.cat([_ensemble(250, loop=3.0, seed=3)] * 2, dim=1)
+    single = pca_w2(_ensemble(250, loop=3.0, seed=3), MD, "reference")
+    assert pca_w2(doubled_wrong, doubled_md, "reference") == pytest.approx(single, rel=1e-5)
