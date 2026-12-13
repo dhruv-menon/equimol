@@ -1,4 +1,4 @@
-![equimol banner](assets/figures/equimol%20-%20banner.png)
+![equimol banner](assets/figures/equimol-banner.png)
 
 # equimol
 
@@ -14,6 +14,18 @@ conformations the protein actually visits, and score that set against molecular 
 evaluation protocol is a first-class part of the library, not an afterthought — see
 [docs/evaluation-protocol.md](docs/evaluation-protocol.md).
 
+<p align="center">
+  <img src="assets/figures/equimol-conformations.webp" alt="A protein sweeping through its conformational ensemble" width="760">
+</p>
+
+<p align="center">
+  <sub>
+    ATLAS target <code>6h49_A</code>, 157 residues, from a 100 ns all-atom MD replicate. Gold is a
+    single conformation sweeping along the ensemble's first principal component; teal are four
+    further conformations drawn from across the same ensemble. Every frame is a real MD snapshot.
+  </sub>
+</p>
+
 ## What works today
 
 | | Status |
@@ -24,7 +36,7 @@ evaluation protocol is a first-class part of the library, not an afterthought �
 | Ensemble metrics: pairwise RMSD, RMSF, RMSF correlation, PCA W2 | ✅ `equimol.metrics` |
 | Rigid superposition and RMSD | ✅ `equimol.geometry.alignment` |
 | Energy/force and property regression, coordinate diffusion | ✅ `equimol.tasks`, `equimol.diffusion` |
-| ATLAS reference-data loader | 🚧 in progress |
+| ATLAS reference-data loader | ✅ `equimol.data.atlas` |
 | Conformational ensemble sampler | 🚧 in progress |
 
 Metric validation: `equimol.metrics` reproduces AlphaFlow's reported ATLAS pairwise RMSD from
