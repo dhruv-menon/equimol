@@ -37,6 +37,12 @@ class GraphBatch:
         batch: [N] integer, which graph each node belongs to; non-decreasing.
         num_graphs: number of graphs, including any with no nodes.
         edge_attr: [E, D] float, invariant edge features, or None.
+        node_mask: [N] bool, True for real nodes, or None when every node is real.
+
+    A node_mask marks nodes that occupy a row but are not part of the structure: a backbone
+    oxygen missing from a residue keeps its slot so the atom-to-residue layout stays regular.
+    Such a node must be excluded from any per-graph reduction — a centre of mass, a mean, a loss
+    — or its placeholder coordinate moves a quantity it never belonged to.
 
     Only graph fields live here; training targets belong to the task. Checks are kept cheap
     (shapes, dtypes, index ranges) because a GraphBatch is built every step, and again at
@@ -49,6 +55,7 @@ class GraphBatch:
     batch: torch.Tensor
     num_graphs: int
     edge_attr: torch.Tensor | None = None
+    node_mask: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         n = self.num_nodes
@@ -80,6 +87,16 @@ class GraphBatch:
                 f"edge_attr must have shape [{e}, D], got {tuple(self.edge_attr.shape)}",
             )
             _check(self.edge_attr.is_floating_point(), f"edge_attr must be floating point, got {self.edge_attr.dtype}")
+
+        if self.node_mask is not None:
+            _check(
+                self.node_mask.shape == (n,),
+                f"node_mask must have shape [{n}], got {tuple(self.node_mask.shape)}",
+            )
+            _check(
+                self.node_mask.dtype == torch.bool,
+                f"node_mask must be a boolean tensor, got {self.node_mask.dtype}",
+            )
 
     @property
     def num_nodes(self) -> int:

@@ -44,7 +44,7 @@ UNK = RESIDUE_TYPES.index("UNK")
 
 PROTEIN_FIELDS = ("atom_name", "residue_index", "residue_type", "chain_id")
 # Per-atom Structure fields, concatenated along the atom axis when batching.
-ATOM_FIELDS = ("pos", "z", *PROTEIN_FIELDS)
+ATOM_FIELDS = ("pos", "z", *PROTEIN_FIELDS, "node_mask")
 
 _INT_DTYPES = frozenset({torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64})
 
@@ -68,9 +68,16 @@ class Structure:
         residue_index: [N] integer.
         residue_type: [N] integer.
         chain_id: [N] integer.
+        node_mask: [N] bool, True for real atoms. None = every atom is real.
 
     The four protein fields are all given or all None. Invalid input raises
     ValueError on construction.
+
+    node_mask marks atoms that hold a row without being part of the structure: a backbone
+    oxygen missing from a residue keeps its slot so the atom-to-residue layout stays regular.
+    Such an atom must be left out of any reduction over the structure — a centre of mass, a
+    mean, a loss — or its placeholder coordinate moves a quantity it never belonged to. It is
+    independent of the protein fields: a structure may have either, both or neither.
     """
 
     pos: torch.Tensor
@@ -81,6 +88,7 @@ class Structure:
     residue_index: torch.Tensor | None = None
     residue_type: torch.Tensor | None = None
     chain_id: torch.Tensor | None = None
+    node_mask: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         _check(
@@ -95,6 +103,15 @@ class Structure:
         if self.bond_order is not None:
             self._check_bond_order()
         self._check_protein_fields(n)
+        if self.node_mask is not None:
+            _check(
+                self.node_mask.shape == (n,),
+                f"node_mask must have shape [{n}], got {tuple(self.node_mask.shape)}",
+            )
+            _check(
+                self.node_mask.dtype == torch.bool,
+                f"node_mask must be a boolean tensor, got {self.node_mask.dtype}",
+            )
 
     @property
     def num_atoms(self) -> int:
@@ -126,7 +143,8 @@ class Structure:
             self,
             bond_index=bond_index,
             bond_order=bond_order,
-            **{name: getattr(self, name)[keep] for name in ATOM_FIELDS},
+            **{name: getattr(self, name)[keep] for name in ATOM_FIELDS
+               if getattr(self, name) is not None},  # fmt: skip
         )
 
     # ----- Validation helpers ---------------------------------------------------------
@@ -190,6 +208,7 @@ class StructureBatch:
         batch: [N_total] integer, which structure each atom belongs to. Non-decreasing, so each
             structure's atoms are contiguous: [0, 0, 0, 1, 1, 2, ...].
         num_structures: number of structures, including any with no atoms.
+        node_mask: [N_total] bool, True for real atoms. None = every atom is real.
 
     bond_index is offset into the concatenated atoms and never links two structures;
     residue_index and chain_id stay numbered within each structure. Build one with
@@ -206,6 +225,7 @@ class StructureBatch:
     residue_index: torch.Tensor | None = None
     residue_type: torch.Tensor | None = None
     chain_id: torch.Tensor | None = None
+    node_mask: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         # The concatenation is itself a valid (disconnected) Structure, so reuse its checks.
@@ -231,7 +251,7 @@ class StructureBatch:
         bond_index, bond_order), so the batch never has fields known for only some atoms.
         """
         _check(len(structures) > 0, "from_structures needs at least one Structure")
-        for name in ("bond_index", "bond_order", "atom_name"):
+        for name in ("bond_index", "bond_order", "atom_name", "node_mask"):
             given = {getattr(s, name) is not None for s in structures}
             _check(len(given) == 1, f"{name} must be given for all structures or none")
 
