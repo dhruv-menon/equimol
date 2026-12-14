@@ -23,13 +23,15 @@ Cite the ATLAS paper in anything that reports numbers derived from it.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 import re
 import shutil
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 import numpy as np
@@ -59,7 +61,12 @@ NUM_TEST_TARGETS = 82
 CHAIN_PATTERN = re.compile(r"[0-9a-z]{4}_[A-Za-z0-9]+")
 """An ATLAS chain id: a lowercase PDB id, an underscore, then the chain."""
 
-DOWNLOAD_TIMEOUT = 120.0
+DOWNLOAD_TIMEOUT = 600.0
+
+DOWNLOAD_SEGMENTS = 4
+"""Concurrent byte ranges per archive. The server throttles one connection to ~0.3 MB/s but
+accepts range requests, so four roughly doubles throughput; 8 and 12 measured no better once
+server variance is allowed for. Four is also what ATLAS's own aria2c script uses."""
 
 CACHE_VERSION = 1
 """Bump when the cached fields change; caches written by another version are rebuilt."""
@@ -93,15 +100,20 @@ def download_target(
     root: str | Path,
     archive: ARCHIVE = "analysis",
     overwrite: bool = False,
+    segments: int = DOWNLOAD_SEGMENTS,
 ) -> Path:
     """Download one chain's archive into ``root``/{chain} and return that directory.
 
-    Returns an existing directory untouched unless ``overwrite``. Raises ValueError for a chain id
-    that is not of the form "1abc_A". An interrupted download leaves no directory behind, so a
-    partial fetch is never mistaken for a complete one.
+    Fetches ``segments`` byte ranges concurrently, falling back to one request if the server does
+    not report a size. Returns an existing directory untouched unless ``overwrite``. Raises
+    ValueError for a chain id that is not of the form "1abc_A", and OSError if the assembled
+    archive does not match the advertised size. An interrupted download leaves no directory
+    behind, so a partial fetch is never mistaken for a complete one.
     """
     if not CHAIN_PATTERN.fullmatch(chain):
         raise ValueError(f"Expected an ATLAS chain id like '1abc_A', got {chain!r}")
+    if segments < 1:
+        raise ValueError(f"segments must be at least 1, got {segments}")
 
     destination = Path(root) / chain
     if destination.exists():
@@ -117,8 +129,7 @@ def download_target(
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=f".{chain}."))
     try:
         zip_path = staging / f"{chain}.zip"
-        with urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response, zip_path.open("wb") as handle:  # noqa: S310
-            shutil.copyfileobj(response, handle)
+        _fetch(url, zip_path, segments)
 
         extracted = staging / "extracted"
         extracted.mkdir()
@@ -130,6 +141,51 @@ def download_target(
         shutil.rmtree(staging, ignore_errors=True)
 
     return destination
+
+
+def _archive_size(url: str) -> int | None:
+    """Total bytes of the archive, or None if the server will not serve ranges."""
+    request = Request(url, headers={"Range": "bytes=0-0"})
+    try:
+        with urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response:  # noqa: S310
+            content_range = response.headers.get("content-range")
+    except HTTPError:
+        return None
+    if not content_range or "/" not in content_range:
+        return None
+    total = content_range.rsplit("/", 1)[1]
+    return int(total) if total.isdigit() else None
+
+
+def _fetch(url: str, destination: Path, segments: int) -> None:
+    """Download ``url`` to ``destination``, in ``segments`` concurrent byte ranges where possible."""
+    size = _archive_size(url) if segments > 1 else None
+    if size is None:
+        with urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response, destination.open("wb") as handle:  # noqa: S310
+            shutil.copyfileobj(response, handle)
+        return
+
+    step = size // segments
+    spans = [(i * step, (i + 1) * step - 1 if i < segments - 1 else size - 1) for i in range(segments)]
+    parts = [destination.with_suffix(f".part{i}") for i in range(segments)]
+
+    def fetch_span(span_and_part: tuple[tuple[int, int], Path]) -> None:
+        (start, end), part = span_and_part
+        request = Request(url, headers={"Range": f"bytes={start}-{end}"})
+        with urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response, part.open("wb") as handle:  # noqa: S310
+            shutil.copyfileobj(response, handle)
+
+    with ThreadPoolExecutor(max_workers=segments) as pool:
+        list(pool.map(fetch_span, zip(spans, parts, strict=True)))
+
+    with destination.open("wb") as combined:
+        for part in parts:
+            with part.open("rb") as piece:
+                shutil.copyfileobj(piece, combined)
+            part.unlink()
+
+    if destination.stat().st_size != size:
+        raise OSError(f"{url}: expected {size} bytes, assembled {destination.stat().st_size}")
 
 
 def _extract_safely(bundle: ZipFile, destination: Path) -> None:
