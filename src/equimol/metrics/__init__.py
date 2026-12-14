@@ -12,6 +12,30 @@
 
 """Evaluation metrics. Pure functions on tensors: no models, no datasets."""
 
+from .evaluate import (
+    EvaluationResult,
+    TargetScores,
+    ceiling,
+    collapsed_floor,
+    evaluate,
+    noise_floor,
+    score_target,
+    with_runtime,
+)
 from .ensemble import pairwise_rmsd, pca_projection, pca_w2, rmsf, rmsf_correlation
 
-__all__ = ["pairwise_rmsd", "pca_projection", "pca_w2", "rmsf", "rmsf_correlation"]
+__all__ = [
+    "ceiling",
+    "collapsed_floor",
+    "evaluate",
+    "EvaluationResult",
+    "noise_floor",
+    "score_target",
+    "TargetScores",
+    "with_runtime",
+    "pairwise_rmsd",
+    "pca_projection",
+    "pca_w2",
+    "rmsf",
+    "rmsf_correlation",
+]

@@ -23,13 +23,15 @@ Cite the ATLAS paper in anything that reports numbers derived from it.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 import re
 import shutil
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 import numpy as np
@@ -44,44 +46,47 @@ ATLAS_API = "https://www.dsimb.inserm.fr/ATLAS/api"
 """REST API base. Archives come from {ATLAS_API}/ATLAS/{archive}/{chain}."""
 
 ARCHIVE = Literal["analysis", "protein", "total"]
-"""Which bundle to fetch. "analysis" holds 1001 frames per replicate saved every 100 ps, plus
-ATLAS's own TSV analyses (~140 MB per chain, measured on 5znj_A); "protein" holds 10001 frames at
-10 ps (~0.3-1 GB); "total" adds solvent (3-17 GB). The protocol needs 1000 reference frames, so
-"analysis" is the default. Its files are flat in the archive, named {chain}_R{1,2,3}.xtc alongside
-{chain}.pdb."""
+"""Which bundle to fetch, with the per-chain size:
+
+- "analysis": 1001 frames per replicate at 100 ps, plus ATLAS's TSV analyses (~140 MB)
+- "protein": 10001 frames at 10 ps (0.3-1 GB)
+- "total": as "protein", with solvent (3-17 GB)
+
+Archive members are flat: {chain}.pdb and {chain}_R{1,2,3}.xtc."""
 
 TEST_TARGETS = Path(__file__).parent / "atlas_test_targets.txt"
-"""Resolved against this module, not the working directory, so it loads from anywhere."""
 
 NUM_TEST_TARGETS = 82
 
 CHAIN_PATTERN = re.compile(r"[0-9a-z]{4}_[A-Za-z0-9]+")
-"""An ATLAS chain id: a lowercase PDB id, an underscore, then the chain. Guards the URL and the
-directory name, both of which are built from this string."""
+"""An ATLAS chain id: a lowercase PDB id, an underscore, then the chain."""
 
-DOWNLOAD_TIMEOUT = 120.0
+DOWNLOAD_TIMEOUT = 600.0
+
+DOWNLOAD_SEGMENTS = 4
+"""Concurrent byte ranges per archive. The server throttles one connection to ~0.3 MB/s but
+accepts range requests, so four roughly doubles throughput; 8 and 12 measured no better once
+server variance is allowed for. Four is also what ATLAS's own aria2c script uses."""
 
 CACHE_VERSION = 1
-"""Bumped whenever what the cache stores changes, so a stale cache is refused, not trusted."""
+"""Bump when the cached fields change; caches written by another version are rebuilt."""
 
 CA_SPACING = (3.0, 4.6)
-"""Plausible range for consecutive Cα-Cα distances in Å. Mostly a unit check: nanometres would
-land near 0.38, and a mis-selected atom set near 1.5."""
+"""Plausible range for consecutive Cα-Cα distances in Å."""
 
 NUM_REFERENCE_FRAMES = 1000
 
 NUM_REPLICATES = 3
 EQUILIBRATION_PS = 100.0
-"""ATLAS discards the first 100 ps before computing its own metrics; mirror that for comparability.
-In the "analysis" bundle this drops exactly the t=0 frame, leaving 1000 frames per replicate, which
-is the reference count the protocol asks for."""
+"""Discarded before use, as ATLAS does for its own metrics. In the "analysis" bundle this drops the
+t=0 frame, leaving 1000 frames per replicate."""
 
 
 def test_targets() -> list[str]:
-    """Return the 82 pinned ATLAS test chain ids, e.g. ["5znj_A", "6d7y_A", ...].
+    """Return the 82 ATLAS test chain ids, e.g. ["5znj_A", "6d7y_A", ...].
 
-    Reads atlas_test_targets.txt next to this module, skipping "#" comment lines. This list is
-    frozen by the protocol: read it, never regenerate it, so numbers stay comparable.
+    The list is frozen by docs/evaluation-protocol.md; regenerating it breaks comparability with
+    published numbers.
     """
     lines = TEST_TARGETS.read_text(encoding="utf-8").splitlines()
     targets = [stripped for line in lines if (stripped := line.strip()) and not stripped.startswith("#")]
@@ -95,24 +100,20 @@ def download_target(
     root: str | Path,
     archive: ARCHIVE = "analysis",
     overwrite: bool = False,
+    segments: int = DOWNLOAD_SEGMENTS,
 ) -> Path:
-    """Download one chain's archive into ``root`` and return the path to the extracted directory.
+    """Download one chain's archive into ``root``/{chain} and return that directory.
 
-    Contract:
-        - Skips the download when the target directory already exists, unless ``overwrite``.
-        - Extracts into its own directory per chain, so one bad archive cannot touch another.
-        - Raises ValueError for a chain id that is not of the form "1abc_A".
-
-    Pitfalls:
-        - ATLAS's own download script passes --no-check-certificate. Do NOT copy that: verify TLS,
-          and if the certificate is genuinely broken, fail loudly rather than silently trusting it.
-        - A failed download must not leave a half-extracted directory behind that the skip-check
-          above would then treat as complete. Extract to a temporary path and rename on success.
-        - Downloaded archives are untrusted input: refuse member paths that escape the destination
-          (absolute paths or "..") instead of trusting ZipFile.extractall.
+    Fetches ``segments`` byte ranges concurrently, falling back to one request if the server does
+    not report a size. Returns an existing directory untouched unless ``overwrite``. Raises
+    ValueError for a chain id that is not of the form "1abc_A", and OSError if the assembled
+    archive does not match the advertised size. An interrupted download leaves no directory
+    behind, so a partial fetch is never mistaken for a complete one.
     """
     if not CHAIN_PATTERN.fullmatch(chain):
         raise ValueError(f"Expected an ATLAS chain id like '1abc_A', got {chain!r}")
+    if segments < 1:
+        raise ValueError(f"segments must be at least 1, got {segments}")
 
     destination = Path(root) / chain
     if destination.exists():
@@ -128,8 +129,7 @@ def download_target(
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=f".{chain}."))
     try:
         zip_path = staging / f"{chain}.zip"
-        with urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response, zip_path.open("wb") as handle:  # noqa: S310
-            shutil.copyfileobj(response, handle)
+        _fetch(url, zip_path, segments)
 
         extracted = staging / "extracted"
         extracted.mkdir()
@@ -143,12 +143,56 @@ def download_target(
     return destination
 
 
-def _extract_safely(bundle: ZipFile, destination: Path) -> None:
-    """Extract ``bundle`` into ``destination``, refusing members that would escape it.
+def _archive_size(url: str) -> int | None:
+    """Total bytes of the archive, or None if the server will not serve ranges."""
+    request = Request(url, headers={"Range": "bytes=0-0"})
+    try:
+        with urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response:  # noqa: S310
+            content_range = response.headers.get("content-range")
+    except HTTPError:
+        return None
+    if not content_range or "/" not in content_range:
+        return None
+    total = content_range.rsplit("/", 1)[1]
+    return int(total) if total.isdigit() else None
 
-    ZipFile.extractall trusts the names inside the archive, so a member called ``../../x`` or
-    ``/etc/x`` writes outside the destination. ATLAS is a reputable source, but the archive is
-    still data fetched over the network, and this is three lines.
+
+def _fetch(url: str, destination: Path, segments: int) -> None:
+    """Download ``url`` to ``destination``, in ``segments`` concurrent byte ranges where possible."""
+    size = _archive_size(url) if segments > 1 else None
+    if size is None:
+        with urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response, destination.open("wb") as handle:  # noqa: S310
+            shutil.copyfileobj(response, handle)
+        return
+
+    step = size // segments
+    spans = [(i * step, (i + 1) * step - 1 if i < segments - 1 else size - 1) for i in range(segments)]
+    parts = [destination.with_suffix(f".part{i}") for i in range(segments)]
+
+    def fetch_span(span_and_part: tuple[tuple[int, int], Path]) -> None:
+        (start, end), part = span_and_part
+        request = Request(url, headers={"Range": f"bytes={start}-{end}"})
+        with urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response, part.open("wb") as handle:  # noqa: S310
+            shutil.copyfileobj(response, handle)
+
+    with ThreadPoolExecutor(max_workers=segments) as pool:
+        list(pool.map(fetch_span, zip(spans, parts, strict=True)))
+
+    with destination.open("wb") as combined:
+        for part in parts:
+            with part.open("rb") as piece:
+                shutil.copyfileobj(piece, combined)
+            part.unlink()
+
+    if destination.stat().st_size != size:
+        raise OSError(f"{url}: expected {size} bytes, assembled {destination.stat().st_size}")
+
+
+def _extract_safely(bundle: ZipFile, destination: Path) -> None:
+    """Extract ``bundle`` into ``destination``, rejecting members that escape it or are symlinks.
+
+    ``ZipFile.extractall`` trusts the names in the archive, so a member named ``../../x`` writes
+    outside the destination.
     """
     resolved = destination.resolve()
     for member in bundle.infolist():
@@ -161,27 +205,13 @@ def _extract_safely(bundle: ZipFile, destination: Path) -> None:
 
 
 def read_replicates(chain: str, root: str | Path) -> tuple[Structure, list[torch.Tensor]]:
-    """Read one chain's trajectories from disk as Cα coordinates.
+    """Read one chain's trajectories as Cα coordinates in Å.
 
-    Returns the ATLAS starting structure (Cα only) and one [frames, N, 3] float32 tensor per
-    replicate, in replicate order.
+    Returns the ATLAS starting structure, Cα only, and one [frames, N, 3] float32 tensor per
+    replicate, covering the frames after the EQUILIBRATION_PS cut. Raises ValueError if a
+    replicate disagrees with the structure on atom count.
 
-    Shapes:
-        - output: Structure with N atoms, and NUM_REPLICATES tensors of [frames, N, 3]
-
-    Contract:
-        - Every replicate has the same N as the starting structure, in the same residue order;
-          raise ValueError if ATLAS ever disagrees rather than silently truncating.
-        - Frames after the EQUILIBRATION_PS cut only.
-        - Coordinates in Å.
-
-    Pitfalls:
-        - The .xtc holds every protein atom (8936 for 5znj_A), not just Cα, so select on atom name
-          from the bundle's {chain}.pdb rather than assuming one atom per residue.
-        - GROMACS .xtc stores nanometres, but biotite's XTCFile returns Å (verified on 5znj_A:
-          median consecutive-atom distance 1.786, a bond length). Still assert Cα-Cα spacing is
-          ~3.8 after selection: a silent factor of 10 would make every metric look spectacular.
-        - Frames are stored unaligned; alignment belongs to the protocol step, not here.
+    Frames are returned unaligned; superposition belongs to docs/evaluation-protocol.md §5.
     """
     directory = Path(root) / chain
     pdb_path = directory / f"{chain}.pdb"
@@ -221,9 +251,8 @@ def read_replicates(chain: str, root: str | Path) -> tuple[Structure, list[torch
 def _check_ca_spacing(frames: torch.Tensor, label: str) -> None:
     """Raise ValueError unless consecutive Cα are a protein-like distance apart.
 
-    Catches the two silent disasters at once: coordinates still in nanometres, and a selection
-    that picked the wrong atoms. Uses the median over the first frame, so chain breaks (which
-    are legitimately far apart) do not trip it.
+    Catches both coordinates left in nanometres and a wrong atom selection. Takes the median over
+    the first frame, so legitimate chain breaks do not trip it.
     """
     spacing = (frames[0, 1:] - frames[0, :-1]).norm(dim=-1).median().item()
     low, high = CA_SPACING
@@ -260,10 +289,8 @@ class AtlasTarget:
     def reference(self, num_frames: int = 1000, replicate: int = 0) -> torch.Tensor:
         """Return [num_frames, N, 3] from one replicate, for scoring a model against.
 
-        Frames are taken at an even stride across the whole trajectory, not the first
-        ``num_frames``: the opening of a trajectory is still relaxing away from the crystal
-        structure and under-represents the slow motions. The stride makes this deterministic,
-        so the same call always yields the same reference.
+        Frames are taken deterministically at an even stride over the whole trajectory, rather
+        than from the start, which is still relaxing away from the experimental structure.
 
         Raises ValueError if the replicate holds fewer than ``num_frames`` frames.
         """
@@ -274,12 +301,9 @@ class AtlasTarget:
     def ceiling_pair(self, num_frames: int = 1000) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (replicate 0, pooled replicates 1 and 2) for the MD-vs-MD ceiling.
 
-        Scoring one of these against the other answers "how well can anything do", since both are
-        the same protein under the same force field, differing only by seed. This matches
-        AlphaFlow's setup of comparing against the first replicate and pooling the other two.
-
-        Each side holds ``num_frames`` frames, so the ceiling is not flattered by the reference
-        being larger than what a model is allowed to produce.
+        Both sides are the same protein under the same force field, differing only by seed, so
+        scoring one against the other bounds what any model can achieve. Each side holds
+        ``num_frames`` frames.
         """
         pooled = torch.cat(self.replicates[1:])
         return (
@@ -304,13 +328,9 @@ def _subsample(frames: torch.Tensor, num_frames: int, label: str) -> torch.Tenso
 def load_target(chain: str, root: str | Path, cache: bool = True) -> AtlasTarget:
     """Load one target, downloading and parsing it if needed.
 
-    With ``cache``, writes Cα coordinates to {root}/cache/{chain}.pt on first load and reads that
-    afterwards, so the multi-GB archives can be deleted once every target is cached. The whole
-    82-target cache is roughly 250 MB.
-
-    The cache stores Cα coordinates only, so bump the cache's own version marker if what this
-    module extracts ever changes; a stale cache that silently disagrees with the parser is worse
-    than no cache.
+    With ``cache``, Cα coordinates are written to {root}/cache/{chain}.pt on first load and read
+    from there afterwards, so the archives can be deleted once every target is cached; all 82
+    come to roughly 250 MB. See CACHE_VERSION.
     """
     cache_path = Path(root) / "cache" / f"{chain}.pt"
     if cache and cache_path.is_file():
@@ -329,7 +349,7 @@ def load_target(chain: str, root: str | Path, cache: bool = True) -> AtlasTarget
 
 
 def _cache_fields(target: AtlasTarget) -> dict:
-    """Flatten a target into plain tensors, so the cache holds no pickled equimol classes."""
+    """Flatten a target into plain tensors; the cache holds no pickled equimol classes."""
     return {
         "version": CACHE_VERSION,
         "chain": target.chain,
@@ -339,7 +359,7 @@ def _cache_fields(target: AtlasTarget) -> dict:
 
 
 def _write_cache(path: Path, target: AtlasTarget) -> None:
-    """Write the cache atomically, so an interrupted write leaves no half-file to be read later."""
+    """Write the cache atomically; an interrupted write leaves no file behind."""
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_suffix(".pt.partial")
     torch.save(_cache_fields(target), staging)
@@ -347,11 +367,7 @@ def _write_cache(path: Path, target: AtlasTarget) -> None:
 
 
 def _read_cache(path: Path, chain: str) -> AtlasTarget | None:
-    """Return the cached target, or None if the cache is stale or unreadable.
-
-    Returning None rather than raising means a cache written by an older version is simply
-    rebuilt. weights_only=True keeps this from executing arbitrary pickles.
-    """
+    """Return the cached target, or None if the cache is stale or unreadable, so it is rebuilt."""
     try:
         fields = torch.load(path, weights_only=True)
     except Exception:
@@ -372,10 +388,8 @@ def load_test_set(
 ) -> Iterator[AtlasTarget]:
     """Yield targets one at a time, defaulting to the 82 from ``test_targets()``.
 
-    An iterator because the full test set does not belong in memory at once, and because scoring
-    is per target anyway. Takes an explicit ``chains`` list so the same loader can reach the 1265
-    train targets later without a rewrite; note that training on those forfeits the zero-shot
-    claim (see docs/evaluation-protocol.md §11).
+    An iterator because the full test set does not fit in memory at once. ``chains`` accepts any
+    chain list, including the ATLAS train split.
     """
     for chain in chains if chains is not None else test_targets():
         yield load_target(chain, root, cache=cache)

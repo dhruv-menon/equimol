@@ -23,3 +23,8 @@ notebooks/
 *.pt
 *.pth
 *.ckpt
+
+# Reference data and evaluation output (ATLAS is CC-BY-NC: never vendored).
+# Anchored, or these would also match src/equimol/data/.
+/data/
+/results/
