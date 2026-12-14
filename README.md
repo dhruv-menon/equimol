@@ -7,7 +7,7 @@
 
 **Equimol is a PyTorch library for learning, sampling, and evaluating molecular conformational distributions.**
 
-Its flagship application is modelling protein conformational ensembles. Use Equimol to test whether a predicted ensemble captures the same flexible regions and collective motions as molecular dynamics (MD) simulations.
+Equimol brings together equivariant neural networks, energy-based modelling and generative methods to study molecular conformations. It provides a unified environment for learning potential energy surfaces, training coordinate diffusion models and evaluating conformational ensembles against molecular dynamics (MD) simulations.
 
 <p align="center">
   <img src="assets/figures/equimol-conformations.webp" width="760" alt="Gold backbone moving through a set of teal reference conformations of ATLAS protein 6h49_A">
@@ -15,7 +15,7 @@ Its flagship application is modelling protein conformational ensembles. Use Equi
   <sub>ATLAS 6h49_A · 157 residues · 100 ns of MD. Gold shows snapshots ordered along the first principal component. Teal shows four other snapshots from the same trajectory.</sub>
 </p>
 
-Equimol provides equivariant graph neural networks, coordinate diffusion models and tools for comparing conformational ensembles. You can evaluate predictions from any model using Cα coordinates alone.
+The evaluation tools are model-agnostic: you can score predictions from any method using Cα coordinates alone.
 
 > **Sampling status**
 > The backbone sampler generates a structure of a specified length from a trained checkpoint. Sampling alternative conformations conditioned on an input structure is in development.
