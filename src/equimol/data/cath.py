@@ -32,9 +32,12 @@ layout BackboneDiffusionTask corrupts. Unresolved atoms keep their row and are m
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 from collections.abc import Collection, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Literal
+from urllib.request import urlopen
 
 import torch
 from torch.utils.data import Dataset
@@ -44,6 +47,15 @@ from equimol.structure import ATOM_NAMES, UNK, Structure
 
 CHAIN_SET = "chain_set.jsonl"
 CHAIN_SET_SPLITS = "chain_set_splits.json"
+
+CHAIN_SET_URL = "https://people.csail.mit.edu/ingraham/graph-protein-design/data/cath"
+"""Where the two files come from: the release accompanying Ingraham et al. (NeurIPS 2019).
+
+chain_set.jsonl is about 490 MB, chain_set_splits.json under 1 MB. Not vendored here; the
+underlying CATH data is CC-BY 4.0, so cite CATH and the paper in anything built on it.
+"""
+
+DOWNLOAD_TIMEOUT = 600.0
 
 SPLIT = Literal["train", "validation", "test"]
 """The three splits chain_set_splits.json defines."""
@@ -56,6 +68,40 @@ BACKBONE_CODES: tuple[int, ...] = tuple(ATOM_NAMES.index(name) for name in BACKB
 
 BACKBONE_ELEMENTS: tuple[int, ...] = (7, 6, 6, 8)
 """Atomic numbers aligned with BACKBONE_ATOMS."""
+
+
+def download_chain_set(root: str | Path, *, overwrite: bool = False) -> Path:
+    """Download chain_set.jsonl and chain_set_splits.json into ``root`` and return it.
+
+    Each file is written to a temporary name in the same directory and renamed only once the
+    whole body has arrived, so an interrupted download never leaves a short file that later
+    looks like a complete corpus. A file already present is left alone unless ``overwrite``.
+
+    Raises:
+        OSError: if a download does not match the size the server advertised.
+    """
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+
+    for name in (CHAIN_SET_SPLITS, CHAIN_SET):  # the small one first, so a typo fails fast
+        destination = root / name
+        if destination.exists() and not overwrite:
+            continue
+        handle, staging = tempfile.mkstemp(dir=root, prefix=f".{name}.")
+        staging = Path(staging)
+        try:
+            with urlopen(f"{CHAIN_SET_URL}/{name}", timeout=DOWNLOAD_TIMEOUT) as response:  # noqa: S310
+                advertised = response.headers.get("content-length")
+                with open(handle, "wb") as sink:
+                    shutil.copyfileobj(response, sink)
+            written = staging.stat().st_size
+            if advertised is not None and written != int(advertised):
+                raise OSError(f"{name} is {written} bytes, server advertised {advertised}")
+            staging.replace(destination)
+        finally:
+            staging.unlink(missing_ok=True)
+
+    return root
 
 
 def parse_chain(record: Mapping[str, Any]) -> Structure:
