@@ -27,6 +27,7 @@ def knn_graph(
     *,
     batch: Optional[torch.Tensor] = None,
     loop: bool = False,
+    node_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Build directed k-nearest-neighbor edges within each graph.
 
@@ -36,6 +37,9 @@ def knn_graph(
             removal.
         batch: Optional graph id per node with shape ``[N]``.
         loop: Whether a node can choose itself as a neighbor.
+        node_mask: Optional ``[N]`` bool marking real nodes. Nodes that are False take no part:
+            they neither send nor receive, and are not candidate neighbours, so every real node
+            still gets ``k`` real neighbours rather than losing a slot to a placeholder.
 
     Returns:
         ``edge_index`` with shape ``[2, E]``.
@@ -47,9 +51,13 @@ def knn_graph(
     if batch is None:
         batch = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
 
+    present = batch == batch  # all True, the right shape and device
+    if node_mask is not None:
+        present = node_mask
+
     edges = []
     for graph_id in torch.unique(batch, sorted=True):
-        nodes = torch.nonzero(batch == graph_id, as_tuple=False).flatten()
+        nodes = torch.nonzero((batch == graph_id) & present, as_tuple=False).flatten()
         n = nodes.numel()
         if n == 0:
             continue

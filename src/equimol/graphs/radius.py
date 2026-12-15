@@ -27,6 +27,7 @@ def radius_graph(
     *,
     batch: Optional[torch.Tensor] = None,
     loop: bool = False,
+    node_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Build directed edges for node pairs within a radius.
 
@@ -35,6 +36,8 @@ def radius_graph(
         radius: Distance cutoff.
         batch: Optional graph id per node with shape ``[N]``.
         loop: Whether to include self-edges.
+        node_mask: Optional ``[N]`` bool marking real nodes. Nodes that are False take no part:
+            they neither send nor receive.
 
     Returns:
         ``edge_index`` with shape ``[2, E]``.
@@ -50,4 +53,7 @@ def radius_graph(
 
     row, col = edge_index
     dist2 = ((x[row] - x[col]) ** 2).sum(dim=-1)
-    return edge_index[:, dist2 <= radius * radius]
+    keep = dist2 <= radius * radius
+    if node_mask is not None:
+        keep &= node_mask[row] & node_mask[col]
+    return edge_index[:, keep]

@@ -27,6 +27,10 @@ class KNNBuilder(GraphBuilder):
     Directed: j -> i for each of i's k nearest j, so every node receives exactly k messages
     (fewer in a structure with at most k nodes, where every pair is connected). Typical use for
     the flagship: k-NN over Cα atoms (ca_only() first).
+
+    Nodes marked False in ``structures.node_mask`` are left out of the graph entirely. Their
+    coordinates are placeholders, and after centring a placeholder sits at the origin, inside the
+    structure, where it would otherwise be picked as a near neighbour of real atoms.
     """
 
     def __init__(self, k: int) -> None:
@@ -38,7 +42,9 @@ class KNNBuilder(GraphBuilder):
     def forward(self, structures: StructureBatch) -> torch.Tensor:
         # knn_graph returns (node, neighbour) pairs. Message passing sums at dst, so flip them:
         # each node then receives from its k nearest neighbours.
-        return knn_graph(structures.pos, self.k, batch=structures.batch).flip(0)
+        return knn_graph(
+            structures.pos, self.k, batch=structures.batch, node_mask=structures.node_mask
+        ).flip(0)
 
     def extra_repr(self) -> str:
         return f"k={self.k}"
@@ -48,7 +54,7 @@ class RadiusBuilder(GraphBuilder):
     """Connects every pair of nodes in the same structure at most ``cutoff`` Angstrom apart.
 
     Both directions of each pair are included. Unlike k-NN, the number of edges per node varies
-    with local density.
+    with local density. Nodes marked False in ``structures.node_mask`` are left out entirely.
     """
 
     def __init__(self, cutoff: float) -> None:
@@ -60,7 +66,9 @@ class RadiusBuilder(GraphBuilder):
     def forward(self, structures: StructureBatch) -> torch.Tensor:
         # "Within cutoff" is symmetric, so radius_graph already returns both directions of every
         # pair and no flip is needed (unlike KNNBuilder).
-        return radius_graph(structures.pos, self.cutoff, batch=structures.batch)
+        return radius_graph(
+            structures.pos, self.cutoff, batch=structures.batch, node_mask=structures.node_mask
+        )
 
     def extra_repr(self) -> str:
         return f"cutoff={self.cutoff}"

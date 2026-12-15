@@ -159,3 +159,40 @@ def test_radius_builder_rejects_non_positive_cutoff(cutoff):
 
 def test_radius_builder_repr_shows_cutoff():
     assert "cutoff=2.5" in repr(RadiusBuilder(2.5))
+
+
+def _masked_batch(positions: list[list[float]], mask: list[bool]) -> StructureBatch:
+    return StructureBatch.from_structures([
+        Structure(
+            pos=torch.tensor(positions, dtype=torch.float32),
+            z=torch.full((len(positions),), 6),
+            node_mask=torch.tensor(mask),
+        )
+    ])
+
+
+@pytest.mark.parametrize(
+    "builder", [KNNBuilder(k=2), RadiusBuilder(cutoff=5.0)], ids=["knn", "radius"]
+)
+def test_builders_leave_masked_atoms_out_of_the_graph(builder):
+    """A placeholder sits at the origin after centring, where it would look like a near neighbour."""
+    batch = _masked_batch(_line(5), [True, True, False, True, True])
+
+    edge_index = builder(batch)
+
+    assert 2 not in edge_index.flatten().tolist()
+
+
+@pytest.mark.parametrize(
+    "builder", [KNNBuilder(k=2), RadiusBuilder(cutoff=5.0)], ids=["knn", "radius"]
+)
+def test_moving_a_masked_atom_does_not_change_the_graph(builder):
+    """The placeholder coordinate is arbitrary, so no edge may depend on it."""
+    positions = _line(5)
+    batch = _masked_batch(positions, [True, True, False, True, True])
+
+    moved = [row[:] for row in positions]
+    moved[2] = [100.0, -50.0, 7.0]
+    elsewhere = _masked_batch(moved, [True, True, False, True, True])
+
+    assert torch.equal(builder(batch), builder(elsewhere))

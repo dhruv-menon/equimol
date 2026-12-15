@@ -99,3 +99,69 @@ def test_knn_graph_accepts_positions_that_require_grad():
     assert not edge_index.requires_grad
     (x**2).sum().backward()  # x's own graph is untouched
     assert x.grad is not None
+
+
+# ----- node_mask: placeholder nodes take no part --------------------------------------------
+
+
+def test_knn_graph_leaves_masked_nodes_out_of_every_edge():
+    x = torch.tensor([[0.0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]])
+    node_mask = torch.tensor([True, False, True, True])
+
+    edge_index = knn_graph(x, k=2, node_mask=node_mask)
+
+    assert 1 not in edge_index.flatten().tolist()
+
+
+def test_a_masked_neighbour_does_not_cost_a_real_node_its_slot():
+    """Dropping the edge afterwards would leave the node with k-1 real neighbours."""
+    x = torch.tensor([[0.0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [4, 0, 0]])
+    node_mask = torch.tensor([True, False, True, True, True])
+
+    edge_index = knn_graph(x, k=2, node_mask=node_mask)
+    counts = torch.bincount(edge_index[0], minlength=5)
+
+    assert counts.tolist() == [2, 0, 2, 2, 2]  # every real node keeps two real neighbours
+
+
+def test_knn_graph_without_a_mask_is_unchanged():
+    x = torch.randn(6, 3)
+
+    assert torch.equal(knn_graph(x, k=3), knn_graph(x, k=3, node_mask=torch.ones(6, dtype=torch.bool)))
+
+
+def test_knn_graph_masks_within_each_graph_of_a_batch():
+    x = torch.tensor([[0.0, 0, 0], [1, 0, 0], [2, 0, 0], [10, 0, 0], [11, 0, 0], [12, 0, 0]])
+    batch = torch.tensor([0, 0, 0, 1, 1, 1])
+    node_mask = torch.tensor([True, False, True, True, True, False])
+
+    edge_index = knn_graph(x, k=1, batch=batch, node_mask=node_mask)
+
+    present = set(edge_index.flatten().tolist())
+    assert present == {0, 2, 3, 4}
+    assert torch.all(batch[edge_index[0]] == batch[edge_index[1]])
+
+
+def test_knn_graph_handles_a_graph_with_one_real_node():
+    x = torch.tensor([[0.0, 0, 0], [1, 0, 0]])
+    node_mask = torch.tensor([True, False])
+
+    assert knn_graph(x, k=2, node_mask=node_mask).shape == (2, 0)
+
+
+def test_radius_graph_leaves_masked_nodes_out_of_every_edge():
+    x = torch.tensor([[0.0, 0, 0], [1, 0, 0], [2, 0, 0]])
+    node_mask = torch.tensor([True, False, True])
+
+    edge_index = radius_graph(x, radius=5.0, node_mask=node_mask)
+
+    assert 1 not in edge_index.flatten().tolist()
+    assert edge_index.shape == (2, 2)  # 0 <-> 2, both directions
+
+
+def test_radius_graph_without_a_mask_is_unchanged():
+    x = torch.randn(6, 3)
+
+    assert torch.equal(
+        radius_graph(x, radius=1.5), radius_graph(x, radius=1.5, node_mask=torch.ones(6, dtype=torch.bool))
+    )

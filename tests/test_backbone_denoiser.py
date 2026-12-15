@@ -357,3 +357,88 @@ def test_the_task_can_train_it_end_to_end():
     assert loss.requires_grad and torch.isfinite(loss)
     assert any(p.grad is not None and bool((p.grad.abs() > 0).any()) for p in denoiser.time_embedding.parameters())
     assert any(p.grad is not None and bool((p.grad.abs() > 0).any()) for p in backbone.parameters())
+
+
+# ----- placeholder atoms must not reach the real ones ----------------------------------------
+
+
+def _protein(residues: int, absent: set[int], seed: int = 0):
+    """A protein whose `absent` atom rows are placeholders at the origin."""
+    from equimol.structure import ATOM_NAMES, Structure
+
+    generator = torch.Generator().manual_seed(seed)
+    atoms = residues * 4
+    pos = 6.0 * torch.randn(atoms, 3, generator=generator)
+    mask = torch.ones(atoms, dtype=torch.bool)
+    for row in absent:
+        mask[row] = False
+        pos[row] = 0.0
+    codes = torch.tensor([ATOM_NAMES.index(name) for name in ("N", "CA", "C", "O")])
+    return Structure(
+        pos=pos,
+        z=torch.tensor([7, 6, 6, 8]).repeat(residues),
+        atom_name=codes.repeat(residues),
+        residue_index=torch.arange(residues).repeat_interleave(4),
+        residue_type=torch.zeros(atoms, dtype=torch.long),
+        chain_id=torch.zeros(atoms, dtype=torch.long),
+        node_mask=mask,
+    )
+
+
+def test_a_placeholder_coordinate_cannot_change_a_real_atom_s_prediction():
+    """The whole point of node_mask reaching the graph: the loss masks absent atoms, but before
+    this the message passing still let their origin placeholder pull on real neighbours."""
+    from dataclasses import replace
+
+    from equimol.pipeline import DistanceRBF, GraphPipeline, KNNBuilder, ResidueTypeOneHot
+    from equimol.structure import StructureBatch
+
+    torch.manual_seed(0)
+    absent = {5, 9, 22}
+    structure = _protein(8, absent)
+    batch = StructureBatch.from_structures([structure])
+
+    pipeline = GraphPipeline(
+        builder=KNNBuilder(k=6),
+        node_featurizers=[ResidueTypeOneHot()],
+        edge_featurizers=[DistanceRBF(num_basis=6, cutoff=12.0)],
+    )
+    backbone = EGNN(
+        in_dim=pipeline.node_dim + TIME_DIM, edge_dim=pipeline.edge_dim, hidden_dim=16, num_layers=3
+    )
+    denoiser = BackboneDenoiser(backbone, time_dim=TIME_DIM)
+    t = torch.tensor([7])
+
+    here = denoiser(pipeline(batch), t)
+
+    # Fling every placeholder far away; nothing a real atom sees may change.
+    moved = structure.pos.clone()
+    for row in absent:
+        moved[row] = torch.tensor([250.0, -130.0, 71.0])
+    there = denoiser(pipeline(replace(batch, pos=moved)), t)
+
+    present = structure.node_mask
+    assert torch.allclose(here[present], there[present], atol=1e-6)
+
+
+def test_a_placeholder_atom_receives_no_update_of_its_own():
+    from equimol.pipeline import DistanceRBF, GraphPipeline, KNNBuilder, ResidueTypeOneHot
+    from equimol.structure import StructureBatch
+
+    torch.manual_seed(0)
+    absent = {5, 9}
+    batch = StructureBatch.from_structures([_protein(6, absent)])
+    pipeline = GraphPipeline(
+        builder=KNNBuilder(k=4),
+        node_featurizers=[ResidueTypeOneHot()],
+        edge_featurizers=[DistanceRBF(num_basis=6, cutoff=12.0)],
+    )
+    denoiser = BackboneDenoiser(
+        EGNN(in_dim=pipeline.node_dim + TIME_DIM, edge_dim=pipeline.edge_dim, hidden_dim=16, num_layers=3),
+        time_dim=TIME_DIM,
+    )
+
+    eps_hat = denoiser(pipeline(batch), torch.tensor([3]))
+
+    for row in absent:
+        assert torch.allclose(eps_hat[row], torch.zeros(3), atol=1e-7)
