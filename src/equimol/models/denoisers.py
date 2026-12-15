@@ -239,5 +239,4 @@ class EGNNCoordinateDenoiser(nn.Module):
         gate = self.output_gate(h_updated)
         delta_x = x_t_updated - x_t
 
-        eps_hat = gate * delta_x
-        return eps_hat
+        return gate * delta_x

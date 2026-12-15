@@ -20,11 +20,7 @@ from equimol.geometry.torsions import dihedral_angle
 
 
 def _validate_backbone_coordinates(coordinates: torch.Tensor) -> None:
-    if coordinates.ndim != 3:
-        raise ValueError(
-            f"Expected backbone coordinates with shape [R, 4, 3], "
-            f"got {tuple(coordinates.shape)}."
-        )
+    # shape[1:] == (4, 3) already implies ndim == 3.
     if coordinates.shape[1:] != (4, 3):
         raise ValueError(
             f"Expected backbone coordinates with shape [R, 4, 3], "

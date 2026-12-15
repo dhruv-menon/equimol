@@ -15,17 +15,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from equimol.layers.pooling import global_add_pool, global_mean_pool
+from equimol.layers.pooling import get_pooling
 from equimol.layers.vector_egnn import VectorEGNNBackbone
-
-
-def _get_pooling(pooling: str):
-    if pooling == "sum":
-        return global_add_pool
-    if pooling == "mean":
-        return global_mean_pool
-    else:
-        raise ValueError(f"pooling type: {pooling} is not supported by equimol")
 
 
 # ----------------------------------------
@@ -106,7 +97,7 @@ class VectorEGNNRegressor(nn.Module):
             nn.Linear(hidden_dim, 1)
         )
 
-        self.pool = _get_pooling(pooling = pooling)
+        self.pool = get_pooling(pooling = pooling)
 
     def forward(self,
                 h: torch.Tensor,

@@ -74,8 +74,6 @@ CACHE_VERSION = 1
 CA_SPACING = (3.0, 4.6)
 """Plausible range for consecutive Cα-Cα distances in Å."""
 
-NUM_REFERENCE_FRAMES = 1000
-
 NUM_REPLICATES = 3
 EQUILIBRATION_PS = 100.0
 """Discarded before use, as ATLAS does for its own metrics. In the "analysis" bundle this drops the

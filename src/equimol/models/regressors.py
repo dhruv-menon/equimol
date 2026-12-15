@@ -17,7 +17,7 @@ from typing import Optional
 import torch
 from torch import nn
 
-from equimol.layers.pooling import global_add_pool, global_mean_pool
+from equimol.layers.pooling import get_pooling
 from equimol.models.backbones import EGNNBackbone, AttentiveEGNNBackbone
 
 # ----------------------------------------
@@ -44,14 +44,6 @@ from equimol.models.backbones import EGNNBackbone, AttentiveEGNNBackbone
 # Complexity:
 #    - O(LE) message passing for L layers and E edges.
 # ----------------------------------------
-
-def _get_pooling(pooling: str):
-    if pooling == "sum":
-        return global_add_pool
-    elif pooling == "mean":
-        return global_mean_pool
-    else:
-        raise ValueError(f"pooling type: {pooling} is not supported by equimol")
 
 
 class EGNNRegressor(nn.Module):
@@ -90,7 +82,7 @@ class EGNNRegressor(nn.Module):
             nn.Linear(hidden_dim, 1),
         )
 
-        self.pool = _get_pooling(pooling = pooling)
+        self.pool = get_pooling(pooling = pooling)
 
     def forward(self,
                 h: torch.Tensor,
@@ -186,7 +178,7 @@ class AttentiveEGNNRegressor(nn.Module):
             nn.Linear(hidden_dim, 1),
         )
 
-        self.pool = _get_pooling(pooling = pooling)
+        self.pool = get_pooling(pooling = pooling)
 
     def forward(self,
                 h: torch.Tensor,
