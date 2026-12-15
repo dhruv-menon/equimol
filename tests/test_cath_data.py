@@ -545,3 +545,35 @@ def test_overwrite_replaces_what_is_there(tmp_path, monkeypatch):
         download_chain_set(tmp_path, overwrite=True)
 
     assert (tmp_path / CHAIN_SET).read_bytes() == payloads[CHAIN_SET]
+
+
+def test_read_splits_drops_entries_that_are_not_splits(tmp_path):
+    """The real file carries cath_nodes, a chain-to-topology map, beside the three splits."""
+    path = tmp_path / CHAIN_SET_SPLITS
+    path.write_text(
+        json.dumps({
+            "train": ["aaa"],
+            "validation": ["bbb"],
+            "test": ["ccc"],
+            "cath_nodes": {"aaa": ["1.20.5"], "bbb": ["2.60.40"]},
+        }),
+        encoding="utf-8",
+    )
+
+    assert read_splits(path) == {"train": ["aaa"], "validation": ["bbb"], "test": ["ccc"]}
+
+
+def test_a_non_split_entry_is_not_offered_as_a_split(tmp_path):
+    _write_chain_set(tmp_path, [_record(name="aaa")])
+    _write_splits(tmp_path, {"train": ["aaa"], "cath_nodes": {"aaa": ["1.20.5"]}})
+
+    with pytest.raises(ValueError, match="not a split"):
+        CATHBackbones(tmp_path, "cath_nodes")
+
+
+def test_read_splits_still_rejects_a_file_that_is_not_an_object(tmp_path):
+    path = tmp_path / CHAIN_SET_SPLITS
+    path.write_text(json.dumps(["aaa", "bbb"]), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="JSON object"):
+        read_splits(path)

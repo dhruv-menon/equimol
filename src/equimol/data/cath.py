@@ -15,11 +15,12 @@
 Reads the CATH 4.2 chain set released with Ingraham et al. (NeurIPS 2019) and used since by
 ProteinMPNN, Chroma and AlphaFlow, so numbers stay comparable with theirs. Two files:
 
-- ``chain_set.jsonl``: one JSON object per line, with ``name`` (e.g. "1a0aA"), ``seq`` (one-letter,
+- ``chain_set.jsonl``: one JSON object per line, with ``name`` (e.g. "3fkf.A"), ``seq`` (one-letter,
   length R) and ``coords`` (a dict with "N", "CA", "C" and "O", each an R-long list of [x, y, z]).
   An atom the crystal structure does not resolve is [NaN, NaN, NaN].
 - ``chain_set_splits.json``: ``{"train": [...], "validation": [...], "test": [...]}`` over those
-  names, split by CATH topology so no fold is shared between splits.
+  names, split by CATH topology so no fold is shared between splits. It also holds "cath_nodes",
+  a chain-to-topology map that is not a split; read_splits drops it.
 
 Neither file is vendored here; point ``root`` at a directory holding both.
 
@@ -195,17 +196,22 @@ def read_chain_set(path: str | Path, names: Collection[str] | None = None) -> It
 def read_splits(path: str | Path) -> dict[str, list[str]]:
     """Read chain_set_splits.json as {split name: chain names}, each list in file order.
 
+    Entries whose value is not a list are not splits and are left out; the release carries
+    "cath_nodes" alongside the three.
+
     Raises:
         FileNotFoundError: if there is no file at ``path``.
-        ValueError: if the file is not a JSON object of name lists.
+        ValueError: if the file does not hold a JSON object.
     """
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"no splits file at {path}")
     splits = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(splits, dict) or not all(isinstance(value, list) for value in splits.values()):
-        raise ValueError(f"{path} must hold a JSON object of chain-name lists")
-    return {name: list(value) for name, value in splits.items()}
+    if not isinstance(splits, dict):
+        raise ValueError(f"{path} must hold a JSON object, got {type(splits).__name__}")
+    # The release also carries "cath_nodes", a chain-to-topology-code map rather than a split, so
+    # entries that are not name lists are dropped instead of rejected.
+    return {name: list(value) for name, value in splits.items() if isinstance(value, list)}
 
 
 class CATHBackbones(Dataset[Structure]):
