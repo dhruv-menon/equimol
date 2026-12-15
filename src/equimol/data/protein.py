@@ -46,97 +46,25 @@ def prepare_protein_backbone_batch(
     config: ProteinBackboneBatchConfig | None = None,
     radial_basis = None,
 ) -> GeometricBatch:
-
     """Prepare a full-backbone protein diffusion batch.
 
-    Input contract:
-        data.coordinates:    [R, 4, 3]
-        data.atom_mask:      [R, 4] or None
-        data.residue_types:  [R] or None
-        data.residue_index:  [R] or None
-        data.batch:          [R] or None
+    Shapes:
+        - data.coordinates: [R, 4, 3], one residue's N, CA, C, O
+        - data.atom_mask: [R, 4]; data.residue_types, data.residue_index, data.batch: [R]; any
+          of them may be None
+        - returned GeometricBatch: h [4R, F], x [4R, 3], edge_index [2, E], edge_attr [E, A] or
+          None, batch [4R], mask [4R]
 
-    Atom order per residue:
-        0 = N
-        1 = CA
-        2 = C
-        3 = O
-
-    Output contract:
-        h:          [4R, F]
-        x:          [4R, 3]
-        edge_index: [2, E]
-        edge_attr:  [E, A] or None
-        batch:      [4R]
-        mask:       [4R]
-
-    Adapter step:
-        X_backbone in R^{R x 4 x 3}
-        X_atom = reshape(X_backbone, [4R, 3])
-
-        atom_type_i = i mod 4
-        atom_to_residue_i = floor(i / 4)
-        batch_atom_i = batch_residue_{atom_to_residue_i}
-        mask_atom_i = atom_mask.reshape([4R])
-
-    Node features:
-        h_i = concat(
-            one_hot(atom_type_i),
-            optional one_hot(residue_type_{atom_to_residue_i}),
-            optional positional/residue-index feature
-        )
-
-    Backbone covalent graph:
-        For residue r:
-            N_r  <-> CA_r
-            CA_r <-> C_r
-            C_r  <-> O_r
-        For adjacent residues:
-            C_r  <-> N_{r+1}
-
-    Radius graph:
-        edge i -> j exists if:
-            ||x_i - x_j||_2 <= radius
-            batch_i == batch_j
-            i != j
-
-    Combined graph:
-        edge_index = union(backbone_edges, radius_edges)
-
-    Edge features:
-        distance:
-            d_ij = ||x_i - x_j||_2
-            radial_ij = RBF(d_ij)
-
-        optional edge type:
-            backbone intra-residue bond
-            peptide bond
-            radius contact
-
-        edge_attr_ij = concat(radial_ij, edge_type_ij)
-
-    Diffusion usage:
-        x_t, eps = q_sample_coordinates(x, t, schedule, batch=batch)
-        eps_hat = model(h, x_t, t, edge_index, batch, edge_attr)
-        loss = coordinate_noise_mse(eps_hat, eps, node_mask=mask)
-
-    TODO:
-        1. Use ProteinBackboneAdapter.to_atom_tensors(data).
-        2. Build atom one-hot features.
-        3. Add optional residue-type features.
-        4. Add optional residue-index/position feature.
-        5. Build backbone covalent edges.
-        6. Build radius edges.
-        7. Merge/deduplicate edges.
-        8. Build radial and edge-type edge_attr.
-        9. Return GeometricBatch.
+    Node features are the atom-type one-hot, plus a residue-type one-hot and the residue's
+    normalised position along the chain when ``config`` asks for them. Edges come from
+    ``build_protein_backbone_graph``; with ``config.use_edge_type`` each edge carries two flags
+    saying whether the covalent graph, the radius graph, or both produced it.
     """
     config = config or ProteinBackboneBatchConfig()
     protein_atom_tensor = ProteinBackboneAdapter().to_atom_tensors(data)
     x = protein_atom_tensor.coordinates
     batch = protein_atom_tensor.batch
     mask = protein_atom_tensor.atom_mask
-    num_nodes = x.shape[0]
 
     # Node features: atom type, optional residue type, optional residue index.
     atom_types = protein_atom_tensor.atom_types

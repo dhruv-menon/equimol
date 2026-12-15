@@ -12,6 +12,7 @@
 
 """Task-level EGNN model recipes"""
 
+from .backbone_denoiser import BackboneDenoiser
 from .denoisers import EGNNCoordinateDenoiser
 from .vector_denoisers import VectorEGNNCoordinateDenoiser
 from .regressors import EGNNRegressor
@@ -23,6 +24,7 @@ from .backbones import AttentiveEGNNBackbone
 
 __all__ = [
     "AttentiveEGNNBackbone",
+    "BackboneDenoiser",
     "AttentiveEGNNRegressor",
     "EGNNBackbone",
     "EGNNCoordinateDenoiser",

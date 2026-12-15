@@ -24,6 +24,18 @@ from .atlas import (
     read_replicates,
     test_targets,
 )
+from .cath import (
+    BACKBONE_CODES,
+    BACKBONE_ELEMENTS,
+    CATHBackbones,
+    CHAIN_SET,
+    CHAIN_SET_SPLITS,
+    RESIDUE_LETTERS,
+    SPLIT,
+    parse_chain,
+    read_chain_set,
+    read_splits,
+)
 from .md17 import (
     KCAL_MOL_TO_MEV,
     MD17_MOLECULES,
@@ -51,6 +63,13 @@ from .types import GeometricBatch
 
 __all__ = [
     "ARCHIVE",
+    "BACKBONE_CODES",
+    "BACKBONE_ELEMENTS",
+    "CATHBackbones",
+    "CHAIN_SET",
+    "CHAIN_SET_SPLITS",
+    "RESIDUE_LETTERS",
+    "SPLIT",
     "ATLAS_API",
     "AtlasTarget",
     "download_target",
@@ -67,6 +86,9 @@ __all__ = [
     "load_qm9",
     "load_rmd17",
     "load_target",
+    "parse_chain",
+    "read_chain_set",
+    "read_splits",
     "load_test_set",
     "prepare_md17_batch",
     "prepare_protein_backbone_batch",

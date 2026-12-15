@@ -76,8 +76,7 @@ def segmented_softmax(scores: torch.Tensor,
     exp_scores = shifted.exp() # [E, 1]
     denom_per_node = segment_sum(exp_scores, dst, num_nodes) # [N, 1]
     denom_per_edge = denom_per_node[dst].clamp_min(torch.finfo(scores.dtype).eps) # [E, 1]
-    alpha = exp_scores / denom_per_edge # [E, 1]
-    return alpha
+    return exp_scores / denom_per_edge # [E, 1]
 
 
 class InvariantEdgeAttention(nn.Module):

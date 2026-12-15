@@ -17,16 +17,7 @@ import torch.nn as nn
 from e3nn import o3
 
 from equimol.layers.irrep_egnn import IrrepEGNNBackbone
-from equimol.layers.pooling import global_add_pool, global_mean_pool
-
-
-def _get_pooling(pooling: str):
-    if pooling == "sum":
-        return global_add_pool
-    if pooling == "mean":
-        return global_mean_pool
-    else:
-        raise ValueError(f"pooling type: {pooling} is not supported by equimol")
+from equimol.layers.pooling import get_pooling
 
 
 def _scalar_slice(irreps: o3.Irreps) -> slice:
@@ -120,7 +111,7 @@ class IrrepEGNNRegressor(nn.Module):
             nn.SiLU(),
             nn.Linear(scalar_dim, 1),
         )
-        self.pool = _get_pooling(pooling)
+        self.pool = get_pooling(pooling)
 
     def forward(
         self,

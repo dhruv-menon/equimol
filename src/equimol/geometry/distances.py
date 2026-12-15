@@ -65,5 +65,4 @@ def squared_distance(
     if a.shape[-1] != b.shape[-1]:
             raise ValueError(f"Dimensional mismatch between tensors a: {a.shape[-1]} and b: {b.shape[-1]}")
     rel = a - b
-    squared_dist = (rel * rel).sum(dim = -1)
-    return squared_dist
+    return (rel * rel).sum(dim = -1)

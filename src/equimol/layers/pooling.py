@@ -68,5 +68,13 @@ def global_mean_pool(h: torch.Tensor, batch: Optional[torch.Tensor]) -> torch.Te
     pooled_sum = segment_sum(h, batch, num_graphs) # [B, H]
     ones = torch.ones((h.size(0), 1), dtype = h.dtype, device = h.device) # [N, 1]
     counts = segment_sum(ones, batch, num_graphs) # [B, 1]
-    pooled_mean = pooled_sum / counts
-    return pooled_mean
+    return pooled_sum / counts
+
+
+def get_pooling(pooling: str):
+    """Return the pooling function named by ``pooling``: "sum" or "mean"."""
+    if pooling == "sum":
+        return global_add_pool
+    if pooling == "mean":
+        return global_mean_pool
+    raise ValueError(f"pooling type: {pooling} is not supported by equimol")

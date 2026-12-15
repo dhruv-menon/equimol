@@ -76,4 +76,5 @@ class GraphPipeline(nn.Module):
             batch=structures.batch,
             num_graphs=structures.num_structures,
             edge_attr=edge_attr,
+            node_mask=structures.node_mask,
         )

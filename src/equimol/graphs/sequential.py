@@ -78,8 +78,7 @@ def sequential_edges(
 
         row = torch.cat(rows)
         col = torch.cat(cols)
-        edges = torch.stack([row, col], dim = 0)
-        return edges
+        return torch.stack([row, col], dim = 0)
 
     device = batch.device
     batches = []
