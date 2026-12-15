@@ -6,7 +6,7 @@ requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
-    "torch>=2.3",
+    "torch>=2.13,<2.14",
     "torch-geometric>=2.5",
     "numpy>=1.26",
     "e3nn>=0.6.0",
@@ -70,3 +70,15 @@ markers = [
     "tasks: training task (loss and metrics) tests",
     "training: task-agnostic training loop tests",
 ]
+
+# Windows wheels on PyPI are CPU-only, so a CUDA card there gets "Torch not compiled with CUDA
+# enabled". CUDA 13.0 covers sm_120 (Blackwell, RTX 50-series), which 12.6 and earlier do not.
+# explicit = true keeps this index to torch alone: it also mirrors numpy, pillow and others,
+# which would otherwise start resolving from here instead of PyPI.
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu130", marker = "sys_platform == 'win32'" }]
