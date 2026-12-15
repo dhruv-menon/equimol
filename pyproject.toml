@@ -19,8 +19,6 @@ dependencies = [
 viz = ["matplotlib>=3.8"]
 # Everything the scripts in examples/ import.
 examples = ["matplotlib>=3.8", "tqdm>4.66"]
-# Experiment tracking, for the --wandb flag on the trainer examples.
-tracking = ["wandb>=0.17"]
 
 [dependency-groups]
 dev = [

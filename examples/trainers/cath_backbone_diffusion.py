@@ -9,11 +9,12 @@ to predict the noise added to backbone coordinates. Pass the checkpoint to a sam
 from __future__ import annotations
 
 import argparse
-import json
+import csv
 from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader, Subset
+from tqdm import tqdm
 
 from equimol.backbones import build as build_backbone
 from equimol.data.cath import CATHBackbones, download_chain_set
@@ -23,6 +24,7 @@ from equimol.pipeline import DistanceRBF, GraphPipeline, KNNBuilder, ResidueType
 from equimol.structure import StructureBatch
 from equimol.tasks import BackboneDiffusionTask
 from equimol.training import Trainer, TrainerConfig
+from equimol.utils import banner
 
 
 def pick_device(requested: str) -> torch.device:
@@ -36,17 +38,75 @@ def pick_device(requested: str) -> torch.device:
     return torch.device("cpu")
 
 
-def start_wandb(args: argparse.Namespace):
-    """Open a Weights & Biases run seeded with the command line, and return it.
+class EpochProgress:
+    """A tqdm bar per epoch, standing in for the training loader.
 
-    wandb is imported here rather than at module scope so the script runs without it installed.
-    The returned Run is passed around explicitly instead of using wandb's module-level globals,
-    which keeps a failed run from silently logging into whatever run was opened last.
+    The Trainer owns the epoch loop and iterates the loader itself, so the bar is created here,
+    on each __iter__, rather than wrapped around a single pass. ReportingTask feeds it the loss.
     """
-    import wandb
 
-    config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
-    return wandb.init(project=args.wandb_project, name=args.wandb_name, config=config)
+    def __init__(self, loader: DataLoader, epochs: int) -> None:
+        self.loader = loader
+        self.epochs = epochs
+        self.epoch = 0
+        self.bar: tqdm | None = None
+        self.total = 0.0
+        self.steps = 0
+
+    def __iter__(self):
+        self.epoch += 1
+        self.total, self.steps = 0.0, 0
+        self.bar = tqdm(self.loader, desc=f"epoch {self.epoch}/{self.epochs}", leave=False, unit="batch")
+        return iter(self.bar)
+
+    def __len__(self) -> int:
+        return len(self.loader)
+
+    @property
+    def dataset(self):
+        return self.loader.dataset
+
+    def report_loss(self, value: float) -> None:
+        """Show the epoch's running mean, which is steadier than the latest batch."""
+        self.total += value
+        self.steps += 1
+        if self.bar is not None:
+            self.bar.set_postfix(loss=f"{self.total / self.steps:.4f}")
+
+
+class ReportingTask:
+    """Passes everything through to the task, copying each training loss into the bar."""
+
+    def __init__(self, task, progress: EpochProgress) -> None:
+        self.task = task
+        self.progress = progress
+
+    def loss(self, model, batch):
+        value = self.task.loss(model, batch)
+        self.progress.report_loss(value.detach().item())
+        return value
+
+    def evaluate(self, model, loader, device):
+        return self.task.evaluate(model, loader=loader, device=device)
+
+
+def metrics_appender(path: Path):
+    """Return a callback appending one CSV row per validation, header written from the first row.
+
+    Re-opened per row rather than held open, so a run killed mid-epoch still leaves every
+    completed epoch on disk.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def append(row: dict[str, float]) -> None:
+        fresh = not path.exists()
+        with path.open("a", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(row))
+            if fresh:
+                writer.writeheader()
+            writer.writerow(row)
+
+    return append
 
 
 def build_loaders(args: argparse.Namespace) -> tuple[DataLoader, DataLoader]:
@@ -99,17 +159,13 @@ def main() -> None:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
 
-    parser.add_argument("--wandb", action="store_true",
-                        help="log metrics to Weights & Biases; needs the tracking extra and a login. "
-                             "Set WANDB_MODE=offline to record locally and sync later")
-    parser.add_argument("--wandb-project", default="equimol-cath")
-    parser.add_argument("--wandb-name", default=None, help="run name; wandb invents one if omitted")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
     device = pick_device(args.device)
+    # Before the download and the data, so a run that dies on either still says what it was.
+    print(banner(f"backbone diffusion on CATH · {device}", f"root {args.root}"))
 
-    run = start_wandb(args) if args.wandb else None
     if args.download:
         download_chain_set(args.root)
     loader, val_loader = build_loaders(args)
@@ -134,15 +190,21 @@ def main() -> None:
 
     print(f"{sum(p.numel() for p in model.parameters()):,} parameters")
 
+    progress = EpochProgress(loader, args.epochs)
+    metrics_path = args.checkpoint_path.with_suffix(".metrics.csv")
+    append_metrics = metrics_appender(metrics_path)
+
     def report(row: dict[str, float]) -> None:
         """Trainer calls this once per validation, after the checkpoints are written."""
-        print(json.dumps({key: round(value, 5) for key, value in row.items()}))
-        if run is not None:
-            run.log(row, step=int(row["epoch"]))
+        tqdm.write(" ".join(
+            f"{key}={value:.5f}" if isinstance(value, float) else f"{key}={value}"
+            for key, value in row.items()
+        ))
+        append_metrics(row)
 
     trainer = Trainer(
         model,
-        task,
+        ReportingTask(task, progress),
         optimizer,
         TrainerConfig(
             epochs=args.epochs,
@@ -164,17 +226,10 @@ def main() -> None:
         on_validation=report,
     )
 
-    try:
-        result = trainer.fit(loader, val_loader)
-        if run is not None:  # before finish(), which closes the run to further writes
-            run.summary["best_denoise_mse"] = result.best_metric
-            run.summary["best_epoch"] = result.best_epoch
-    finally:
-        if run is not None:
-            run.finish()
+    result = trainer.fit(progress, val_loader)
 
     print(f"best denoise_mse {result.best_metric:.5f} at epoch {result.best_epoch}")
-    print(f"checkpoint written to {args.checkpoint_path}")
+    print(f"checkpoint {args.checkpoint_path}, metrics {metrics_path}")
 
 
 if __name__ == "__main__":

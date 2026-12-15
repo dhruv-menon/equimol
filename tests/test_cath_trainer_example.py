@@ -7,6 +7,7 @@ denoiser, task, Trainer — so these tests check the wiring rather than the scie
 from __future__ import annotations
 
 import argparse
+import csv
 import importlib.util
 import json
 import math
@@ -18,6 +19,7 @@ import torch
 
 from equimol.data.cath import CHAIN_SET, CHAIN_SET_SPLITS
 from equimol.structure import StructureBatch
+from equimol.utils.banner import ART
 
 pytestmark = pytest.mark.training
 
@@ -80,6 +82,18 @@ def _args(corpus: Path, tmp_path: Path, **overrides) -> argparse.Namespace:
     )
     settings.update(overrides)
     return argparse.Namespace(**settings)
+
+
+def _argv(corpus: Path, tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "cath_backbone_diffusion.py",
+        "--root", str(corpus),
+        "--checkpoint-path", str(tmp_path / "ckpt.pt"),
+        "--epochs", "1", "--batch-size", "2", "--timesteps", "20",
+        "--hidden-dim", "16", "--num-layers", "1", "--time-dim", "8", "--knn", "4",
+        "--num-basis", "4", "--ema-decay", "0", "--device", "cpu",
+        *extra,
+    ]
 
 
 def test_the_loaders_yield_structure_batches(corpus, tmp_path):
@@ -167,119 +181,133 @@ def test_download_is_not_attempted_without_the_flag(corpus, tmp_path, monkeypatc
     trainer.main()
 
 
-# ----- Weights & Biases, behind --wandb ----------------------------------------------------
+# ----- banner, metrics file, progress bar ---------------------------------------------------
 
 
-class _FakeRun:
-    """Stands in for a wandb Run, recording what the script asked it to do."""
-
-    def __init__(self, project, name, config):
-        self.project, self.name, self.config = project, name, config
-        self.logged: list[tuple[dict, int | None]] = []
-        self.summary: dict = {}
-        self.finished = False
-
-    def log(self, row, step=None):
-        if self.finished:
-            raise AssertionError("logged to a finished run")
-        self.logged.append((dict(row), step))
-
-    def finish(self):
-        self.finished = True
-
-
-class _FakeWandb:
-    def __init__(self):
-        self.runs: list[_FakeRun] = []
-
-    def init(self, project=None, name=None, config=None):
-        self.runs.append(_FakeRun(project, name, config))
-        return self.runs[-1]
-
-
-@pytest.fixture
-def fake_wandb(monkeypatch):
-    module = _FakeWandb()
-    monkeypatch.setitem(sys.modules, "wandb", module)
-    return module
-
-
-def _argv(corpus: Path, tmp_path: Path, *extra: str) -> list[str]:
-    return [
-        "cath_backbone_diffusion.py",
-        "--root", str(corpus),
-        "--checkpoint-path", str(tmp_path / "ckpt.pt"),
-        "--epochs", "2", "--batch-size", "2", "--timesteps", "20",
-        "--hidden-dim", "16", "--num-layers", "1", "--time-dim", "8", "--knn", "4",
-        "--num-basis", "4", "--ema-decay", "0", "--device", "cpu",
-        *extra,
-    ]
-
-
-def test_wandb_is_untouched_without_the_flag(corpus, tmp_path, monkeypatch, fake_wandb):
+def test_the_banner_opens_every_run(corpus, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path))
 
     trainer.main()
 
-    assert fake_wandb.runs == []
+    out = capsys.readouterr().out
+    for row in ART:
+        assert row in out
+    assert out.lstrip().startswith(ART[0].strip()[:4])  # before anything else the run prints
 
 
-def test_the_flag_opens_a_run_carrying_the_command_line(corpus, tmp_path, monkeypatch, fake_wandb):
-    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--wandb", "--wandb-name", "trial-7"))
+def test_the_banner_survives_a_run_that_dies_on_its_data(tmp_path, monkeypatch, capsys):
+    """It is printed before the corpus is touched, so a failed run still says what it was."""
+    monkeypatch.setattr("sys.argv", _argv(tmp_path / "absent", tmp_path))
 
-    trainer.main()
-
-    assert len(fake_wandb.runs) == 1
-    run = fake_wandb.runs[0]
-    assert run.project == "equimol-cath" and run.name == "trial-7"
-    assert run.config["timesteps"] == 20 and run.config["knn"] == 4
-    assert run.config["root"] == str(corpus)  # Paths stringified, so the config is serialisable
-
-
-def test_every_validation_row_is_logged_against_its_epoch(corpus, tmp_path, monkeypatch, fake_wandb):
-    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--wandb"))
-
-    trainer.main()
-
-    logged = fake_wandb.runs[0].logged
-    assert len(logged) == 2  # one per epoch, since eval_every defaults to 1
-    assert [step for _, step in logged] == [1, 2]
-    assert "denoise_mse" in logged[0][0] and "train_loss" in logged[0][0]
-
-
-def test_the_best_metric_lands_in_the_summary_before_the_run_closes(corpus, tmp_path, monkeypatch, fake_wandb):
-    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--wandb"))
-
-    trainer.main()
-
-    run = fake_wandb.runs[0]
-    assert math.isfinite(run.summary["best_denoise_mse"])
-    assert run.summary["best_epoch"] in (1, 2)
-    assert run.finished
-
-
-def test_the_run_is_closed_even_when_training_raises(corpus, tmp_path, monkeypatch, fake_wandb):
-    """A crashed run left open shows as still running in the dashboard for hours."""
-    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--wandb"))
-    monkeypatch.setattr(trainer.Trainer, "fit", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-
-    with pytest.raises(RuntimeError, match="boom"):
+    with pytest.raises((FileNotFoundError, ValueError)):
         trainer.main()
 
-    assert fake_wandb.runs[0].finished
+    assert ART[0] in capsys.readouterr().out
 
 
-def test_stdout_still_reports_when_wandb_is_on(corpus, tmp_path, monkeypatch, fake_wandb, capsys):
-    """The JSON line is the fallback record; wandb must not replace it."""
-    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--wandb"))
+def test_every_validation_row_reaches_the_metrics_csv(corpus, tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--epochs", "3"))
 
     trainer.main()
 
-    rows = []
-    for line in capsys.readouterr().out.splitlines():
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue  # the prose lines around the per-epoch records
+    rows = list(csv.DictReader((tmp_path / "ckpt.metrics.csv").open()))
+    assert [row["epoch"] for row in rows] == ["1", "2", "3"]
+    assert all(math.isfinite(float(row["denoise_mse"])) for row in rows)
+
+
+def test_the_metrics_csv_carries_one_header(corpus, tmp_path, monkeypatch):
+    """Appending per row must not re-write the header each time."""
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--epochs", "2"))
+
+    trainer.main()
+
+    header, *rows = (tmp_path / "ckpt.metrics.csv").read_text().splitlines()
+    assert header.startswith("epoch,")
     assert len(rows) == 2
-    assert all({"epoch", "train_loss", "denoise_mse"} <= row.keys() for row in rows)
+    assert not any(row.startswith("epoch,") for row in rows)
+
+
+def test_a_metrics_row_is_on_disk_before_the_run_ends(corpus, tmp_path, monkeypatch):
+    """A killed run has to leave its completed epochs behind, so rows cannot be buffered."""
+    seen = []
+
+    append = trainer.metrics_appender(tmp_path / "live.csv")
+
+    def spy(row):
+        append(row)
+        seen.append((tmp_path / "live.csv").read_text().count("\n"))
+
+    monkeypatch.setattr(trainer, "metrics_appender", lambda path: spy)
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--epochs", "2"))
+
+    trainer.main()
+
+    assert seen == [2, 3]  # header plus one row, then two rows
+
+
+def test_the_progress_bar_hands_on_every_batch(corpus, tmp_path):
+    loader, _ = trainer.build_loaders(_args(corpus, tmp_path, batch_size=2))
+    progress = trainer.EpochProgress(loader, epochs=2)
+
+    assert len(progress) == len(loader)
+    assert len(list(progress)) == len(loader)
+    assert len(list(progress)) == len(loader)  # a fresh bar, not one exhausted pass
+
+
+def test_the_progress_bar_counts_epochs_as_it_goes(corpus, tmp_path):
+    loader, _ = trainer.build_loaders(_args(corpus, tmp_path, batch_size=2))
+    progress = trainer.EpochProgress(loader, epochs=3)
+
+    descriptions = []
+    for _ in range(3):
+        list(progress)
+        descriptions.append(progress.bar.desc)
+
+    assert descriptions == ["epoch 1/3", "epoch 2/3", "epoch 3/3"]
+
+
+def test_the_bar_shows_the_running_mean_loss(corpus, tmp_path):
+    loader, _ = trainer.build_loaders(_args(corpus, tmp_path, batch_size=2))
+    progress = trainer.EpochProgress(loader, epochs=1)
+    iter(progress)
+
+    progress.report_loss(2.0)
+    progress.report_loss(4.0)
+
+    assert "3.0000" in progress.bar.postfix  # the mean, not the latest
+
+
+def test_each_epoch_restarts_the_running_mean(corpus, tmp_path):
+    loader, _ = trainer.build_loaders(_args(corpus, tmp_path, batch_size=2))
+    progress = trainer.EpochProgress(loader, epochs=2)
+
+    iter(progress)
+    progress.report_loss(10.0)
+    iter(progress)
+    progress.report_loss(1.0)
+
+    assert "1.0000" in progress.bar.postfix
+
+
+def test_the_reporting_task_passes_the_loss_through_untouched(corpus, tmp_path):
+    """It must report the loss, not replace it: the returned tensor is what backward() uses."""
+    loader, _ = trainer.build_loaders(_args(corpus, tmp_path, batch_size=2))
+    progress = trainer.EpochProgress(loader, epochs=1)
+    iter(progress)
+
+    value = torch.tensor(2.5, requires_grad=True)
+
+    class Inner:
+        def loss(self, model, batch):
+            return value
+
+        def evaluate(self, model, loader, device):
+            return {"denoise_mse": 0.5}
+
+    wrapped = trainer.ReportingTask(Inner(), progress)
+    returned = wrapped.loss(model=None, batch=None)
+
+    assert returned is value
+    assert returned.requires_grad
+    assert "2.5000" in progress.bar.postfix
+    assert wrapped.evaluate(None, loader, torch.device("cpu")) == {"denoise_mse": 0.5}
