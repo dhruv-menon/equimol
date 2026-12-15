@@ -36,6 +36,19 @@ def pick_device(requested: str) -> torch.device:
     return torch.device("cpu")
 
 
+def start_wandb(args: argparse.Namespace):
+    """Open a Weights & Biases run seeded with the command line, and return it.
+
+    wandb is imported here rather than at module scope so the script runs without it installed.
+    The returned Run is passed around explicitly instead of using wandb's module-level globals,
+    which keeps a failed run from silently logging into whatever run was opened last.
+    """
+    import wandb
+
+    config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
+    return wandb.init(project=args.wandb_project, name=args.wandb_name, config=config)
+
+
 def build_loaders(args: argparse.Namespace) -> tuple[DataLoader, DataLoader]:
     """Build the train and validation loaders, collating with StructureBatch.from_structures."""
     splits = [
@@ -85,11 +98,18 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
+
+    parser.add_argument("--wandb", action="store_true",
+                        help="log metrics to Weights & Biases; needs the tracking extra and a login. "
+                             "Set WANDB_MODE=offline to record locally and sync later")
+    parser.add_argument("--wandb-project", default="equimol-cath")
+    parser.add_argument("--wandb-name", default=None, help="run name; wandb invents one if omitted")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
     device = pick_device(args.device)
 
+    run = start_wandb(args) if args.wandb else None
     if args.download:
         download_chain_set(args.root)
     loader, val_loader = build_loaders(args)
@@ -114,6 +134,12 @@ def main() -> None:
 
     print(f"{sum(p.numel() for p in model.parameters()):,} parameters")
 
+    def report(row: dict[str, float]) -> None:
+        """Trainer calls this once per validation, after the checkpoints are written."""
+        print(json.dumps({key: round(value, 5) for key, value in row.items()}))
+        if run is not None:
+            run.log(row, step=int(row["epoch"]))
+
     trainer = Trainer(
         model,
         task,
@@ -135,9 +161,17 @@ def main() -> None:
             "cutoff": args.cutoff,
             "num_basis": args.num_basis,
         },
-        on_validation=lambda row: print(json.dumps({k: round(v, 5) for k, v in row.items()})),
+        on_validation=report,
     )
-    result = trainer.fit(loader, val_loader)
+
+    try:
+        result = trainer.fit(loader, val_loader)
+        if run is not None:  # before finish(), which closes the run to further writes
+            run.summary["best_denoise_mse"] = result.best_metric
+            run.summary["best_epoch"] = result.best_epoch
+    finally:
+        if run is not None:
+            run.finish()
 
     print(f"best denoise_mse {result.best_metric:.5f} at epoch {result.best_epoch}")
     print(f"checkpoint written to {args.checkpoint_path}")
