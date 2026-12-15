@@ -102,7 +102,7 @@ def make_task(featurize=None, **kwargs) -> BackboneDiffusionTask:
     )
 
 
-def make_loader(num_batches: int = 2) -> list[RawBatch]:
+def make_loader(num_batches: int = 2) -> list[StructureBatch]:
     return [make_batch(seed) for seed in range(num_batches)]
 
 

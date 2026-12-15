@@ -24,12 +24,17 @@ Contract these tests assume:
 from __future__ import annotations
 
 import json
+import threading
+from contextlib import contextmanager
+from functools import partial
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 import torch
 from torch.utils.data import DataLoader
 
+from equimol.data import cath
 from equimol.data.cath import (
     BACKBONE_CODES,
     BACKBONE_ELEMENTS,
@@ -37,6 +42,7 @@ from equimol.data.cath import (
     CHAIN_SET_SPLITS,
     RESIDUE_LETTERS,
     CATHBackbones,
+    download_chain_set,
     parse_chain,
     read_chain_set,
     read_splits,
@@ -436,3 +442,106 @@ def test_a_shuffled_loader_batches_chains_of_different_lengths(tmp_path):
         assert batch.pos.shape[0] % 4 == 0
         assert batch.node_mask.shape == (batch.pos.shape[0],)
         assert bool(torch.isfinite(batch.pos).all())
+
+
+# ----- the downloader ----------------------------------------------------------------------
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """Serves the two chain-set files, optionally truncating the body it promised."""
+
+    def __init__(self, payloads: dict[str, bytes], state: dict, *args, short: bool = False, **kwargs):
+        self.payloads = payloads
+        self.state = state
+        self.short = short
+        super().__init__(*args, **kwargs)
+
+    def log_message(self, *args):  # keep the test output clean
+        pass
+
+    def do_GET(self):  # noqa: N802 - name fixed by BaseHTTPRequestHandler
+        name = self.path.rsplit("/", 1)[-1]
+        self.state.setdefault("requests", []).append(name)
+        if name not in self.payloads:
+            self.send_error(404)
+            return
+        body = self.payloads[name]
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body[:-1] if self.short else body)
+
+
+@contextmanager
+def _serving(payloads: dict[str, bytes], *, short: bool = False):
+    state: dict = {}
+    server = HTTPServer(("127.0.0.1", 0), partial(_Handler, payloads, state, short=short))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _payloads(records: list[dict], splits: dict[str, list[str]]) -> dict[str, bytes]:
+    return {
+        CHAIN_SET: "".join(json.dumps(r) + "\n" for r in records).encode(),
+        CHAIN_SET_SPLITS: json.dumps(splits).encode(),
+    }
+
+
+def test_download_writes_both_files(tmp_path, monkeypatch):
+    payloads = _payloads([_record(name="aaa")], {"train": ["aaa"], "validation": [], "test": []})
+    with _serving(payloads) as (url, state):
+        monkeypatch.setattr(cath, "CHAIN_SET_URL", url)
+        returned = download_chain_set(tmp_path)
+
+    assert returned == tmp_path
+    assert (tmp_path / CHAIN_SET).read_bytes() == payloads[CHAIN_SET]
+    assert (tmp_path / CHAIN_SET_SPLITS).read_bytes() == payloads[CHAIN_SET_SPLITS]
+    assert set(state["requests"]) == {CHAIN_SET, CHAIN_SET_SPLITS}
+
+
+def test_what_it_downloads_is_what_the_dataset_reads(tmp_path, monkeypatch):
+    """The downloader and the reader must agree on names, or the pair is useless."""
+    records = [_record(name="aaa", seq="AGW"), _record(name="bbb", seq="AG")]
+    with _serving(_payloads(records, {"train": ["aaa", "bbb"], "validation": [], "test": []})) as (url, _):
+        monkeypatch.setattr(cath, "CHAIN_SET_URL", url)
+        download_chain_set(tmp_path)
+
+    assert CATHBackbones(tmp_path).names == ["aaa", "bbb"]
+
+
+def test_download_leaves_nothing_behind_when_the_body_is_short(tmp_path, monkeypatch):
+    """A truncated file must not survive to look like a complete corpus."""
+    with _serving(_payloads([_record()], {"train": [], "validation": [], "test": []}), short=True) as (url, _):
+        monkeypatch.setattr(cath, "CHAIN_SET_URL", url)
+        with pytest.raises(OSError):
+            download_chain_set(tmp_path)
+
+    assert not (tmp_path / CHAIN_SET).exists()
+    assert list(tmp_path.iterdir()) == []  # no staging file either
+
+
+def test_download_skips_files_already_there(tmp_path, monkeypatch):
+    payloads = _payloads([_record(name="aaa")], {"train": ["aaa"], "validation": [], "test": []})
+    (tmp_path / CHAIN_SET).write_bytes(b"mine\n")
+    with _serving(payloads) as (url, state):
+        monkeypatch.setattr(cath, "CHAIN_SET_URL", url)
+        download_chain_set(tmp_path)
+
+    assert (tmp_path / CHAIN_SET).read_bytes() == b"mine\n"
+    assert state["requests"] == [CHAIN_SET_SPLITS]
+
+
+def test_overwrite_replaces_what_is_there(tmp_path, monkeypatch):
+    payloads = _payloads([_record(name="aaa")], {"train": ["aaa"], "validation": [], "test": []})
+    (tmp_path / CHAIN_SET).write_bytes(b"stale\n")
+    with _serving(payloads) as (url, _):
+        monkeypatch.setattr(cath, "CHAIN_SET_URL", url)
+        download_chain_set(tmp_path, overwrite=True)
+
+    assert (tmp_path / CHAIN_SET).read_bytes() == payloads[CHAIN_SET]
