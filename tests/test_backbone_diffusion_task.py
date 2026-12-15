@@ -13,7 +13,6 @@ import pytest
 import torch
 from torch import nn
 
-from equimol.backbones.base import BackboneOutput
 from equimol.diffusion.schedules import linear_beta_schedule
 from equimol.graphs.batch import GraphBatch
 from equimol.structure import Structure, StructureBatch
@@ -66,9 +65,9 @@ class NoisePredictor(nn.Module):
         self.scale = nn.Parameter(torch.ones(1))
         self.projection = nn.Linear(FEATURE_DIM, 1)
 
-    def forward(self, graph: GraphBatch) -> BackboneOutput:
+    def forward(self, graph: GraphBatch, t: torch.Tensor) -> torch.Tensor:
         weight = self.projection(graph.h)
-        return BackboneOutput(scalars=graph.h, pos=graph.x * self.scale * weight)
+        return graph.x * self.scale * weight
 
 
 def make_batch(seed: int = 0, atom_mask: torch.Tensor | None = None) -> StructureBatch:
@@ -300,8 +299,8 @@ def test_a_perfect_denoiser_scores_zero_loss():
             super().__init__()
             self.noise = noise
 
-        def forward(self, graph: GraphBatch) -> BackboneOutput:
-            return BackboneOutput(scalars=graph.h, pos=self.noise)
+        def forward(self, graph: GraphBatch, t: torch.Tensor) -> torch.Tensor:
+            return self.noise
 
     task = make_task()
     batch = make_batch()
@@ -389,8 +388,8 @@ def test_a_better_denoiser_scores_a_lower_metric():
             super().__init__()
             self.factor = factor
 
-        def forward(self, graph: GraphBatch) -> BackboneOutput:
-            return BackboneOutput(scalars=graph.h, pos=graph.x * self.factor)
+        def forward(self, graph: GraphBatch, t: torch.Tensor) -> torch.Tensor:
+            return graph.x * self.factor
 
     task = make_task()
     loader = make_loader()
@@ -510,15 +509,15 @@ class IdentityPredictor(nn.Module):
     the schedule apart.
     """
 
-    def forward(self, graph: GraphBatch) -> BackboneOutput:
-        return BackboneOutput(scalars=graph.h, pos=graph.x)
+    def forward(self, graph: GraphBatch, t: torch.Tensor) -> torch.Tensor:
+        return graph.x
 
 
 class ZeroPredictor(nn.Module):
     """Predicts no noise at all, so the per-atom error is exactly ||eps||^2."""
 
-    def forward(self, graph: GraphBatch) -> BackboneOutput:
-        return BackboneOutput(scalars=graph.h, pos=torch.zeros_like(graph.x))
+    def forward(self, graph: GraphBatch, t: torch.Tensor) -> torch.Tensor:
+        return torch.zeros_like(graph.x)
 
 
 def test_the_split_is_labelled_the_right_way_round():
@@ -549,3 +548,42 @@ def test_evaluate_divides_by_present_atoms_only():
     expected = eps.square().sum(-1)[mask].mean()
 
     assert metrics["denoise_mse"] == pytest.approx(float(expected), abs=1e-6)
+
+
+class TimestepRecorder(nn.Module):
+    """Predicts nothing, but keeps every timestep it was told about."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.timesteps: list[torch.Tensor] = []
+
+    def forward(self, graph: GraphBatch, t: torch.Tensor) -> torch.Tensor:
+        self.timesteps.append(t.detach().clone())
+        return torch.zeros_like(graph.x)
+
+
+def test_the_model_is_told_which_timestep_it_is_denoising():
+    """Without t the model cannot know how much noise to remove, and nothing else carries it."""
+    task = make_task()
+    model = TimestepRecorder()
+
+    torch.manual_seed(0)
+    task.loss(model, make_batch())
+
+    torch.manual_seed(0)  # the timestep draw is the first thing loss() asks the RNG for
+    expected = task.sample_timesteps(NUM_GRAPHS, device=torch.device("cpu"))
+
+    assert len(model.timesteps) == 1
+    assert torch.equal(model.timesteps[0], expected)
+
+
+def test_evaluate_tells_the_model_the_timestep_it_corrupted_with():
+    task = make_task()
+    model = TimestepRecorder()
+
+    task.evaluate(model, make_loader(), torch.device("cpu"))
+
+    assert model.timesteps, "evaluate never called the model"
+    for drawn in model.timesteps:
+        assert drawn.shape == (NUM_GRAPHS,)
+        assert bool(((drawn >= 0) & (drawn < TIMESTEPS)).all())

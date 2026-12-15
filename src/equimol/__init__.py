@@ -26,6 +26,7 @@ Submodules hold the rest: equimol.layers (building blocks), equimol.data
 from .graphs import fully_connected_edges, knn_graph, radius_graph
 from .models import (
     AttentiveEGNNBackbone,
+    BackboneDenoiser,
     AttentiveEGNNRegressor,
     EGNNBackbone,
     EGNNCoordinateDenoiser,
@@ -34,11 +35,13 @@ from .models import (
     VectorEGNNCoordinateDenoiser,
     VectorEGNNRegressor,
 )
-from .tasks import EnergyForceTask
+from .tasks import BackboneDiffusionTask, EnergyForceTask
 from .training import Task, Trainer, TrainerConfig
 
 __all__ = [
     "AttentiveEGNNBackbone",
+    "BackboneDenoiser",
+    "BackboneDiffusionTask",
     "AttentiveEGNNRegressor",
     "EGNNBackbone",
     "EGNNCoordinateDenoiser",

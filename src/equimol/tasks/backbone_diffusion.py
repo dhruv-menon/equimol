@@ -13,10 +13,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import torch
-from torch import nn
 
 from equimol.diffusion.corruption import q_sample_coordinates
 from equimol.diffusion.losses import coordinate_noise_mse
@@ -46,6 +45,21 @@ Validation loss is an average over randomly drawn noise levels, so resampling it
 variance that has nothing to do with the model. Holding the draw fixed makes successive epochs
 comparable, which matters because the Trainer selects checkpoints on this number.
 """
+
+
+@runtime_checkable
+class Denoiser(Protocol):
+    """What this task requires of a model: predicted noise for a graph at a given timestep.
+
+    Shapes:
+        - graph.x: [4R, 3]; t: [B], one timestep per protein
+        - output: [4R, 3], the predicted noise, in the same normalised units the task corrupts in
+
+    Predicted noise, not denoised coordinates: the task compares the output with the epsilon it
+    added. ``equimol.models.BackboneDenoiser`` adapts any position-updating Backbone to this.
+    """
+
+    def __call__(self, graph: GraphBatch, t: torch.Tensor) -> torch.Tensor: ...
 
 
 def _centre(
@@ -87,9 +101,12 @@ class BackboneDiffusionTask:
     geometry rather than a bead chain.
 
     Model contract:
-        ``model(graph) -> BackboneOutput`` whose ``.pos`` is the predicted noise, shape [4R, 3] —
-        not denoised coordinates. An equivariant backbone satisfies this: noise rotates with the
-        structure, so a model equivariant in coordinates is equivariant in epsilon.
+        ``model(graph, t) -> [4R, 3]``, the predicted noise rather than denoised coordinates; see
+        the Denoiser protocol. The timestep goes to the model rather than into the graph because
+        the embedding that encodes it carries weights, and weights outside the model are outside
+        the optimizer and the checkpoint. An equivariant backbone satisfies the rest: noise
+        rotates with the structure, so a model equivariant in coordinates is equivariant in
+        epsilon.
 
     Graph contract:
         ``featurize(structures)`` is called on ``batch.with_pos(x_t)``, so the graph is built from
@@ -242,7 +259,7 @@ class BackboneDiffusionTask:
         )
         return x_t * mask, eps
 
-    def loss(self, model: nn.Module, batch: Any) -> torch.Tensor:
+    def loss(self, model: Denoiser, batch: Any) -> torch.Tensor:
         """Mean squared error between predicted and actual coordinate noise.
 
         Corrupts the batch at a freshly drawn timestep per protein, rebuilds the graph on the
@@ -252,7 +269,7 @@ class BackboneDiffusionTask:
         Equation:
             - t ~ Uniform{0, ..., T-1}, one per protein
             - x_t, eps = corrupt(x0, batch_index, t, node_mask=mask)
-            - eps_hat = model(featurize(batch.with_pos(x_t))).pos
+            - eps_hat = model(featurize(batch.with_pos(x_t)), t)
             - loss = mean over present atoms of ||eps_hat - eps||^2
 
         Everything stays in normalised units: the loss compares predicted noise with the noise
@@ -264,12 +281,12 @@ class BackboneDiffusionTask:
         x = batch.pos
         node_mask = batch.node_mask
         x_t, eps = self.corrupt(x0=x, batch_index=batch_index, t=t, node_mask=node_mask)
-        eps_hat = model(self.featurize(batch.with_pos(x_t))).pos
+        eps_hat = model(self.featurize(batch.with_pos(x_t)), t)
         return coordinate_noise_mse(eps=eps, eps_hat=eps_hat, node_mask=node_mask)
 
     def evaluate(
         self,
-        model: nn.Module,
+        model: Denoiser,
         loader: Any,
         device: torch.device,
     ) -> dict[str, float]:
@@ -310,7 +327,7 @@ class BackboneDiffusionTask:
                     generator=generator,
                     node_mask=batch.node_mask,
                 )
-                eps_hat = model(self.featurize(batch.with_pos(x_t))).pos
+                eps_hat = model(self.featurize(batch.with_pos(x_t)), t)
 
                 per_atom = (eps_hat - eps).square().sum(dim=-1)  # [4R]
                 weights = (

@@ -18,9 +18,12 @@ The Trainer stays generic; everything about energies, forces, properties or
 noise lives here.
 """
 
+from .backbone_diffusion import BackboneDiffusionTask, Denoiser
 from .energy_force import EnergyForceTask, forces_from_energy
 
 __all__ = [
+    "BackboneDiffusionTask",
+    "Denoiser",
     "EnergyForceTask",
     "forces_from_energy",
 ]
