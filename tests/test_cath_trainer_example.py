@@ -22,6 +22,8 @@ from equimol.data.cath import CHAIN_SET, CHAIN_SET_SPLITS
 from equimol.io import load_pdb
 from equimol.diffusion import cosine_beta_schedule, linear_beta_schedule
 from equimol.pipeline import (
+    BackboneAtomOneHot,
+    BondedFlag,
     DistanceRBF,
     GraphPipeline,
     KNNBuilder,
@@ -29,7 +31,7 @@ from equimol.pipeline import (
     ResidueTypeOneHot,
     SequenceSeparation,
 )
-from equimol.structure import RESIDUE_TYPES, StructureBatch
+from equimol.structure import BACKBONE_ATOMS, RESIDUE_TYPES, StructureBatch
 from equimol.utils.banner import ART
 
 pytestmark = pytest.mark.training
@@ -87,7 +89,7 @@ def _args(corpus: Path, tmp_path: Path, **overrides) -> argparse.Namespace:
         num_layers=1,
         time_dim=8,
         knn=4,
-        cutoff=10.0,
+        cutoff=1.25,
         num_basis=4,
         min_residues=1,
         max_residues=None,
@@ -129,6 +131,32 @@ def test_limit_shortens_both_splits(corpus, tmp_path):
 
     assert len(loader.dataset) == 1
     assert len(val_loader.dataset) == 1
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")),
+])
+def test_pipeline_keeps_backbone_topology_under_coordinate_corruption(corpus, tmp_path, device):
+    args = _args(corpus, tmp_path, knn=1)
+    _, val_loader = trainer.build_loaders(args)
+    structures = next(iter(val_loader)).to(device)
+    noisy = torch.zeros_like(structures.pos)
+    noisy[:, 0] = 10 * torch.arange(len(noisy), device=device)
+    noisy[4, 0] = 30.1
+    graph = trainer.build_pipeline(args).to(device)(structures.with_pos(noisy))
+    edges = list(map(tuple, graph.edge_index.T.tolist()))
+    bonds = set(map(tuple, structures.bond_index.T.tolist()))
+    assert len(edges) == len(set(edges))
+    assert bonds <= set(edges)
+    assert structures.node_mask[graph.edge_index].all()
+    assert (graph.batch[graph.edge_index[0]] == graph.batch[graph.edge_index[1]]).all()
+    spotlight = graph.edge_attr[edges.index((2, 4))].cpu()
+    torch.testing.assert_close(spotlight[:args.num_basis], torch.zeros(args.num_basis))
+    torch.testing.assert_close(spotlight[-3:], torch.tensor([math.log(2), 0.0, 1.0]))
+    assert graph.edge_attr[edges.index((3, 4)), -1] == 0
+    assert {edge for edge, flag in zip(edges, graph.edge_attr[:, -1]) if flag} == bonds
+    torch.testing.assert_close(graph.h[:4, len(RESIDUE_TYPES):].cpu(), torch.eye(4))
 
 
 def test_limit_does_not_overrun_a_short_split(corpus, tmp_path):
@@ -176,13 +204,20 @@ def test_training_runs_and_records_the_scale_in_the_checkpoint(corpus, tmp_path,
     assert metadata["timesteps"] == 20
     assert metadata["schedule"] == {"name": "cosine", "params": {"s": 0.008, "max_beta": 0.999}}
     assert metadata["time_dim"] == 8
-    assert (metadata["knn"], metadata["cutoff"], metadata["num_basis"]) == (4, 10.0, 4)
+    assert (metadata["knn"], metadata["cutoff"], metadata["num_basis"]) == (4, 1.25, 4)
     assert (metadata["backbone"], metadata["hidden_dim"], metadata["num_layers"]) == ("egnn", 16, 1)
-    assert (metadata["node_dim"], metadata["edge_dim"]) == (len(RESIDUE_TYPES), 4)
+    assert (metadata["node_dim"], metadata["edge_dim"]) == (len(RESIDUE_TYPES) + len(BACKBONE_ATOMS), 7)
     assert metadata["pipeline"] == {
-        "builder": {"name": "KNNBuilder", "params": {"k": 4}},
-        "node_featurizers": [{"name": "ResidueTypeOneHot", "params": {}}],
-        "edge_featurizers": [{"name": "DistanceRBF", "params": {"num_basis": 4, "cutoff": 10.0}}],
+        "builder": {"name": "KNNBuilder", "params": {"k": 4, "include_bonds": True}},
+        "node_featurizers": [
+            {"name": "ResidueTypeOneHot", "params": {}},
+            {"name": "BackboneAtomOneHot", "params": {}},
+        ],
+        "edge_featurizers": [
+            {"name": "DistanceRBF", "params": {"num_basis": 4, "cutoff": 1.25}},
+            {"name": "SequenceSeparation", "params": {}},
+            {"name": "BondedFlag", "params": {}},
+        ],
     }
     assert checkpoint["select_metric"] == "denoise_mse"
     assert math.isfinite(checkpoint["best_metric"])
@@ -221,6 +256,14 @@ def test_sampler_cli_writes_backbones_from_training_checkpoint(corpus, tmp_path,
     splits_path.write_text(json.dumps(splits), encoding="utf-8")
     with (corpus / CHAIN_SET).open("a", encoding="utf-8") as records:
         records.write(json.dumps(_chain("held_out", 8)) + "\n")
+    if legacy:
+        def legacy_pipeline(args):
+            return GraphPipeline(
+                KNNBuilder(args.knn), [ResidueTypeOneHot()],
+                [DistanceRBF(num_basis=args.num_basis, cutoff=args.cutoff)],
+            )
+
+        monkeypatch.setattr(trainer, "build_pipeline", legacy_pipeline)
     schedule = "cosine" if legacy else "linear"
     monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--schedule", schedule))
     trainer.main()
@@ -300,8 +343,8 @@ def test_the_recorded_graph_settings_are_the_ones_that_were_used(corpus, tmp_pat
 
     assert (metadata["knn"], metadata["num_basis"]) == (3, 6)
     assert metadata["cutoff"] == pytest.approx(7.5)
-    assert (metadata["hidden_dim"], metadata["edge_dim"]) == (8, 6)
-    assert metadata["pipeline"]["builder"]["params"] == {"k": 3}
+    assert (metadata["hidden_dim"], metadata["edge_dim"]) == (8, 9)
+    assert metadata["pipeline"]["builder"]["params"] == {"k": 3, "include_bonds": True}
     assert metadata["pipeline"]["edge_featurizers"][0]["params"] == {"num_basis": 6, "cutoff": 7.5}
 
 
@@ -353,6 +396,7 @@ def test_the_pipeline_spec_names_what_build_pipeline_builds(corpus, tmp_path):
     built = trainer.build_pipeline(args)
     spec = trainer.pipeline_spec(args)
     classes = {
+        "BackboneAtomOneHot": BackboneAtomOneHot, "BondedFlag": BondedFlag,
         "KNNBuilder": KNNBuilder, "RadiusBuilder": RadiusBuilder,
         "ResidueTypeOneHot": ResidueTypeOneHot, "SequenceSeparation": SequenceSeparation,
         "DistanceRBF": DistanceRBF,
@@ -361,6 +405,7 @@ def test_the_pipeline_spec_names_what_build_pipeline_builds(corpus, tmp_path):
 
     assert type(rebuild(spec["builder"])) is type(built.builder)
     assert rebuild(spec["builder"]).k == built.builder.k
+    assert rebuild(spec["builder"]).include_bonds == built.builder.include_bonds
     assert [e["name"] for e in spec["node_featurizers"]] == [type(f).__name__ for f in built.node_featurizers]
     assert [e["name"] for e in spec["edge_featurizers"]] == [type(f).__name__ for f in built.edge_featurizers]
 

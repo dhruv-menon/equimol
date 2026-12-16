@@ -192,10 +192,13 @@ def test_parse_chain_always_sets_a_node_mask():
     assert complete.node_mask.tolist() == [True] * 12
 
 
-def test_parse_chain_leaves_bonds_unknown():
-    structure = parse_chain(_record(seq="AGW"))
+def test_parse_chain_adds_backbone_bonds_between_present_atoms():
+    structure = parse_chain(_record(seq="AGW", missing={(1, 3), (2, 0)}))
 
-    assert structure.bond_index is None
+    forward = {(0, 1), (1, 2), (2, 3), (2, 4), (4, 5), (5, 6), (9, 10), (10, 11)}
+    assert set(map(tuple, structure.bond_index.T.tolist())) == forward | {
+        (dst, src) for src, dst in forward
+    }
     assert structure.bond_order is None
     assert structure.is_protein
 

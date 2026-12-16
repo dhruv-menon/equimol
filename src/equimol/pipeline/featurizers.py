@@ -23,7 +23,7 @@ import torch.nn.functional as F
 
 from equimol.layers import GaussianRadialBasis
 from equimol.pipeline.base import EdgeFeaturizer, NodeFeaturizer
-from equimol.structure import RESIDUE_TYPES, StructureBatch
+from equimol.structure import ATOM_NAMES, BACKBONE_ATOMS, RESIDUE_TYPES, StructureBatch
 
 
 def _require_protein(structures: StructureBatch, featurizer: str) -> None:
@@ -42,6 +42,25 @@ class ResidueTypeOneHot(NodeFeaturizer):
         _require_protein(structures, "ResidueTypeOneHot")
         one_hot = F.one_hot(structures.residue_type.long(), num_classes=self.out_dim)
         return one_hot.to(structures.pos.dtype)
+
+
+class BackboneAtomOneHot(NodeFeaturizer):
+    """Encode N, CA, C and O in backbone order."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer(
+            "codes", torch.tensor([ATOM_NAMES.index(name) for name in BACKBONE_ATOMS]),
+            persistent=False,
+        )
+
+    @property
+    def out_dim(self) -> int:
+        return len(BACKBONE_ATOMS)
+
+    def forward(self, structures: StructureBatch) -> torch.Tensor:
+        _require_protein(structures, "BackboneAtomOneHot")
+        return (structures.atom_name[:, None] == self.codes).to(structures.pos.dtype)
 
 
 class SequenceSeparation(EdgeFeaturizer):
@@ -67,6 +86,24 @@ class SequenceSeparation(EdgeFeaturizer):
         # Mask rather than index, so row k still describes edge k.
         scaled = torch.where(same_chain, torch.log1p(separation), torch.zeros((), dtype=dtype))
         return torch.stack([scaled, (~same_chain).to(dtype)], dim=1)
+
+
+class BondedFlag(EdgeFeaturizer):
+    """Flag edges found in the fixed topology."""
+
+    @property
+    def out_dim(self) -> int:
+        return 1
+
+    def forward(self, structures: StructureBatch, edge_index: torch.Tensor) -> torch.Tensor:
+        bonds = structures.bond_index
+        if bonds is None or not bonds.numel():
+            return structures.pos.new_zeros((edge_index.shape[1], 1))
+        num_nodes = structures.num_atoms
+        edge_keys = edge_index[0] * num_nodes + edge_index[1]
+        bond_src, bond_dst = bonds.long()
+        bonded = torch.isin(edge_keys, bond_src * num_nodes + bond_dst)
+        return bonded[:, None].to(structures.pos.dtype)
 
 
 class DistanceRBF(EdgeFeaturizer):

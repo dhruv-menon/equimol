@@ -24,7 +24,15 @@ from equimol.data.cath import CATHBackbones, download_chain_set
 from equimol.diffusion import cosine_beta_schedule, linear_beta_schedule
 from equimol.diffusion.schedules import DiffusionSchedule
 from equimol.models import BackboneDenoiser
-from equimol.pipeline import DistanceRBF, GraphPipeline, KNNBuilder, ResidueTypeOneHot
+from equimol.pipeline import (
+    BackboneAtomOneHot,
+    BondedFlag,
+    DistanceRBF,
+    GraphPipeline,
+    KNNBuilder,
+    ResidueTypeOneHot,
+    SequenceSeparation,
+)
 from equimol.structure import StructureBatch
 from equimol.tasks import BackboneDiffusionTask
 from equimol.training import Trainer, TrainerConfig
@@ -161,10 +169,15 @@ def pipeline_spec(args: argparse.Namespace) -> dict:
     mismatch; the names can.
     """
     return {
-        "builder": {"name": "KNNBuilder", "params": {"k": args.knn}},
-        "node_featurizers": [{"name": "ResidueTypeOneHot", "params": {}}],
+        "builder": {"name": "KNNBuilder", "params": {"k": args.knn, "include_bonds": True}},
+        "node_featurizers": [
+            {"name": "ResidueTypeOneHot", "params": {}},
+            {"name": "BackboneAtomOneHot", "params": {}},
+        ],
         "edge_featurizers": [
             {"name": "DistanceRBF", "params": {"num_basis": args.num_basis, "cutoff": args.cutoff}},
+            {"name": "SequenceSeparation", "params": {}},
+            {"name": "BondedFlag", "params": {}},
         ],
     }
 
@@ -172,9 +185,9 @@ def pipeline_spec(args: argparse.Namespace) -> dict:
 def build_pipeline(args: argparse.Namespace) -> GraphPipeline:
     """Build the graph pipeline described by the graph arguments."""
     return GraphPipeline(
-        builder=KNNBuilder(k=args.knn),
-        node_featurizers=[ResidueTypeOneHot()],
-        edge_featurizers=[DistanceRBF(num_basis=args.num_basis, cutoff=args.cutoff)],
+        builder=KNNBuilder(k=args.knn, include_bonds=True),
+        node_featurizers=[ResidueTypeOneHot(), BackboneAtomOneHot()],
+        edge_featurizers=[DistanceRBF(num_basis=args.num_basis, cutoff=args.cutoff), SequenceSeparation(), BondedFlag()],
     )
 
 
@@ -257,7 +270,7 @@ def main() -> None:
     parser.add_argument("--num-layers", type=int, default=6)
     parser.add_argument("--time-dim", type=int, default=32)
     parser.add_argument("--knn", type=int, default=16)
-    parser.add_argument("--cutoff", type=float, default=10.0)
+    parser.add_argument("--cutoff", type=float, default=1.25, help="RBF cutoff in normalized coordinate units")
     parser.add_argument("--num-basis", type=int, default=32)
 
     parser.add_argument("--min-residues", type=int, default=1)

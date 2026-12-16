@@ -31,23 +31,35 @@ class KNNBuilder(GraphBuilder):
     Nodes marked False in ``structures.node_mask`` are left out of the graph entirely. Their
     coordinates are placeholders, and after centring a placeholder sits at the origin, inside the
     structure, where it would otherwise be picked as a near neighbour of real atoms.
+
+    With include_bonds, add known bonds between present nodes and deduplicate edges.
     """
 
-    def __init__(self, k: int) -> None:
+    def __init__(self, k: int, *, include_bonds: bool = False) -> None:
         super().__init__()
         if k <= 0:
             raise ValueError(f"k must be positive, got {k}")
         self.k = k
+        self.include_bonds = include_bonds
 
     def forward(self, structures: StructureBatch) -> torch.Tensor:
         # knn_graph returns (node, neighbour) pairs. Message passing sums at dst, so flip them:
         # each node then receives from its k nearest neighbours.
-        return knn_graph(
+        edges = knn_graph(
             structures.pos, self.k, batch=structures.batch, node_mask=structures.node_mask
         ).flip(0)
+        bonds = structures.bond_index
+        if not self.include_bonds or bonds is None or not bonds.numel():
+            return edges
+        if structures.node_mask is not None:
+            bonds = bonds[:, structures.node_mask[bonds.long()].all(dim=0)]
+        num_nodes = structures.num_atoms
+        src, dst = torch.cat((edges, bonds), dim=1)
+        keys = (src * num_nodes + dst).unique()
+        return torch.stack((keys // num_nodes, keys % num_nodes))
 
     def extra_repr(self) -> str:
-        return f"k={self.k}"
+        return f"k={self.k}, include_bonds=True" if self.include_bonds else f"k={self.k}"
 
 
 class RadiusBuilder(GraphBuilder):

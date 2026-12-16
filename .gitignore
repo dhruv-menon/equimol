@@ -17,6 +17,7 @@ notebooks/
 /logs/
 /figures/
 /outputs/
+/samples/
 /helpers/plotters.py
 
 # Large model/artifact files

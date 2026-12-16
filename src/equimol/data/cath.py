@@ -117,8 +117,7 @@ def parse_chain(record: Mapping[str, Any]) -> Structure:
     takes the whole batch with it. node_mask is set even for a complete chain, because
     StructureBatch.from_structures refuses a batch where only some structures carry one.
 
-    A letter outside RESIDUE_LETTERS becomes UNK. Bonds are left unknown; the graph is built
-    from positions, not topology.
+    A letter outside RESIDUE_LETTERS becomes UNK. Backbone bonds connect present atoms.
 
     Raises:
         ValueError: if the record has no "seq" or "coords", "coords" is missing one of
@@ -150,6 +149,10 @@ def parse_chain(record: Mapping[str, Any]) -> Structure:
     node_mask = torch.isfinite(pos).all(dim=-1)  # [4R]
     # torch.where, not pos * mask: 0 * NaN is NaN, which would reach the loss.
     pos = torch.where(node_mask.unsqueeze(-1), pos, pos.new_zeros(()))
+    slots = torch.arange(pos.shape[0]).reshape(num_residues, len(BACKBONE_ATOMS))
+    src = torch.cat((slots[:, :-1].flatten(), slots[:-1, 2]))
+    dst = torch.cat((slots[:, 1:].flatten(), slots[1:, 0]))
+    bonds = torch.stack((src, dst))[:, node_mask[src] & node_mask[dst]]
 
     def per_residue(values: list[int]) -> torch.Tensor:
         return torch.tensor(values, dtype=torch.long).repeat_interleave(len(BACKBONE_ATOMS))
@@ -158,6 +161,7 @@ def parse_chain(record: Mapping[str, Any]) -> Structure:
     return Structure(
         pos=pos,
         z=torch.tensor(BACKBONE_ELEMENTS, dtype=torch.long).repeat(num_residues),
+        bond_index=torch.cat((bonds, bonds.flip(0)), dim=1),
         atom_name=torch.tensor(BACKBONE_CODES, dtype=torch.long).repeat(num_residues),
         residue_index=per_residue(list(range(num_residues))),
         residue_type=per_residue([UNK if code < 0 else code for code in codes]),
