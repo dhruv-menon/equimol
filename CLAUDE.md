@@ -36,12 +36,19 @@ claiming anything about behaviour, read the file or run the check. In particular
   **3.0**; a predictor knowing only that the data is ~unit-variance scores **1.54** (low_t 2.49,
   high_t 0.59). Compare against 1.54, not 3.0. `high_t` above 0.59 means something is capping
   output magnitude.
-- **The sampler is being rewritten.** `diffusion/sampling.py` holds scaffolds only —
-  `sample_backbone_coordinates`, `_ddpm_update`, `_ddim_update` — against
-  `BackboneDenoiser.forward(graph, t)` and `featurize(structures.with_pos(x_t))`. The old
-  tensor-based path (`sample_coordinates_loop` and its two step functions, on
-  `model(h, x_t, t, edge_index, ...)`) was deleted with the trainer it served. Trained
-  checkpoints stay valid.
+- **Sampling is implemented.** `diffusion/sampling.py` holds `sample_backbone_coordinates`
+  (DDPM and DDIM, the latter over a strided grid) against `BackboneDenoiser.forward(graph, t)`
+  and `featurize(structures.with_pos(x_t))`; `examples/samplers/cath_backbone_sample.py` drives
+  it. The old tensor-based path (`sample_coordinates_loop`, on
+  `model(h, x_t, t, edge_index, ...)`) was deleted with the trainer it served.
+- **Checkpoints describe themselves.** `metadata["pipeline"]` names the builder and every
+  featurizer with its arguments, and `metadata["schedule"]` is `{"name", "params"}`, so
+  `build_pipeline`, `build_denoiser` and `build_schedule` rebuild a run from the checkpoint
+  alone. Widths cannot stand in for this: KNNBuilder and RadiusBuilder give the same
+  `node_dim`/`edge_dim`, and cosine and linear reach `ᾱ[-1]` of 2.7e-06 and 0.74 at the same
+  `timesteps`. Checkpoints written before `f8a48c2` carry neither key; the sampler falls back
+  to the flat `knn`/`cutoff`/`num_basis` keys and to reading width and depth off
+  `backbone.input_projection.weight` and the `backbone.layers.<i>` keys.
 - **Don't start sampling at `t = T - 1`.** With the cosine schedule, `β₉₉₉ = 0.999` and
   `ᾱ₉₉₉ = 2.4e-9`, so `x0_hat = (x_t - √(1-ᾱ)ε̂)/√ᾱ` scales by 2.0e4 and the first step amplifies
   by `√(ᾱ₉₉₈/ᾱ₉₉₉)` = **31.6×**. Start at the largest `t` with `ᾱ_t` above ~1e-4 (`t ≈ 990`);
@@ -63,7 +70,7 @@ claiming anything about behaviour, read the file or run the check. In particular
 
 ## Tests
 
-- `pytest -q` — 847 passing. Markers in `pyproject.toml`; every one is in use.
+- `pytest -q` — 881 passing. Markers in `pyproject.toml`; every one is in use.
 - **Validate tests by planting bugs**: mutate the implementation, confirm the test fails, always
   with a no-op control. A test that cannot fail is worse than no test.
 - Don't assert on docstrings, and remember `runtime_checkable` Protocols with only `__call__`
