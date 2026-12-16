@@ -21,7 +21,8 @@ from tqdm import tqdm
 from equimol.backbones import available as backbone_names
 from equimol.backbones import build as build_backbone
 from equimol.data.cath import CATHBackbones, download_chain_set
-from equimol.diffusion import cosine_beta_schedule
+from equimol.diffusion import cosine_beta_schedule, linear_beta_schedule
+from equimol.diffusion.schedules import DiffusionSchedule
 from equimol.models import BackboneDenoiser
 from equimol.pipeline import DistanceRBF, GraphPipeline, KNNBuilder, ResidueTypeOneHot
 from equimol.structure import StructureBatch
@@ -133,6 +134,41 @@ def build_loaders(args: argparse.Namespace) -> tuple[DataLoader, DataLoader]:
     )
 
 
+def schedule_spec(args: argparse.Namespace) -> dict:
+    """What build_schedule constructs, as JSON: the family and its shape parameters.
+
+    The shape parameters decide alpha_bar at every timestep, and the sampler's whole algebra is
+    read off alpha_bar, so a schedule rebuilt from the wrong family or the wrong parameters
+    samples happily and returns nonsense. ``timesteps`` stays a flat key of its own.
+    """
+    if args.schedule == "linear":
+        return {"name": "linear", "params": {"beta_start": args.beta_start, "beta_end": args.beta_end}}
+    return {"name": "cosine", "params": {"s": args.cosine_s, "max_beta": args.max_beta}}
+
+
+def build_schedule(args: argparse.Namespace) -> DiffusionSchedule:
+    """Build the beta schedule described by the schedule arguments."""
+    if args.schedule == "linear":
+        return linear_beta_schedule(args.timesteps, beta_start=args.beta_start, beta_end=args.beta_end)
+    return cosine_beta_schedule(args.timesteps, s=args.cosine_s, max_beta=args.max_beta)
+
+
+def pipeline_spec(args: argparse.Namespace) -> dict:
+    """What build_pipeline constructs, as JSON: a class name and its arguments per component.
+
+    Recorded in the checkpoint so a sampler can rebuild this exact graph. Swapping KNNBuilder
+    for RadiusBuilder changes no feature width, so node_dim and edge_dim cannot reveal a
+    mismatch; the names can.
+    """
+    return {
+        "builder": {"name": "KNNBuilder", "params": {"k": args.knn}},
+        "node_featurizers": [{"name": "ResidueTypeOneHot", "params": {}}],
+        "edge_featurizers": [
+            {"name": "DistanceRBF", "params": {"num_basis": args.num_basis, "cutoff": args.cutoff}},
+        ],
+    }
+
+
 def build_pipeline(args: argparse.Namespace) -> GraphPipeline:
     """Build the graph pipeline described by the graph arguments."""
     return GraphPipeline(
@@ -173,12 +209,16 @@ def checkpoint_metadata(
 
     Sampling must also reproduce the coordinate scale and the schedule: a mismatch in
     ``sigma_data`` yields structures that look plausible at the wrong size, and a mismatch in
-    ``timesteps`` or ``schedule`` puts every alpha_bar at the wrong index.
+    ``timesteps`` or ``schedule`` puts every alpha_bar at the wrong value.
+
+    ``pipeline`` names the builder and every featurizer with its arguments, so a sampler
+    rebuilds the graph rather than assuming it. ``knn``, ``cutoff`` and ``num_basis`` stay as
+    flat keys for anything already reading them.
     """
     return {
         "sigma_data": task.sigma_data,
         "timesteps": args.timesteps,
-        "schedule": "cosine",
+        "schedule": schedule_spec(args),
         "time_dim": args.time_dim,
         "knn": args.knn,
         "cutoff": args.cutoff,
@@ -188,6 +228,7 @@ def checkpoint_metadata(
         "num_layers": args.num_layers,
         "node_dim": pipeline.node_dim,
         "edge_dim": pipeline.edge_dim,
+        "pipeline": pipeline_spec(args),
     }
 
 
@@ -201,6 +242,11 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--timesteps", type=int, default=1000)
+    parser.add_argument("--schedule", choices=["cosine", "linear"], default="cosine")
+    parser.add_argument("--cosine-s", type=float, default=0.008, help="cosine schedule offset")
+    parser.add_argument("--max-beta", type=float, default=0.999, help="cosine schedule beta clamp")
+    parser.add_argument("--beta-start", type=float, default=1e-4, help="linear schedule only")
+    parser.add_argument("--beta-end", type=float, default=2e-2, help="linear schedule only")
     parser.add_argument("--ema-decay", type=float, default=0.999,
                         help="0 disables EMA; validation otherwise scores the EMA copy, which "
                              "lags the live weights badly over a short run")
@@ -252,7 +298,7 @@ def main() -> None:
 
     pipeline = build_pipeline(args).to(device)
     model = build_denoiser(pipeline, args).to(device)
-    task = BackboneDiffusionTask(pipeline, cosine_beta_schedule(args.timesteps))
+    task = BackboneDiffusionTask(pipeline, build_schedule(args))
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
     print(f"{sum(p.numel() for p in model.parameters()):,} parameters")

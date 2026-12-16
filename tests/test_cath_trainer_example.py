@@ -11,6 +11,7 @@ import csv
 import importlib.util
 import json
 import math
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,6 +19,16 @@ import pytest
 import torch
 
 from equimol.data.cath import CHAIN_SET, CHAIN_SET_SPLITS
+from equimol.io import load_pdb
+from equimol.diffusion import cosine_beta_schedule, linear_beta_schedule
+from equimol.pipeline import (
+    DistanceRBF,
+    GraphPipeline,
+    KNNBuilder,
+    RadiusBuilder,
+    ResidueTypeOneHot,
+    SequenceSeparation,
+)
 from equimol.structure import RESIDUE_TYPES, StructureBatch
 from equimol.utils.banner import ART
 
@@ -66,6 +77,11 @@ def _args(corpus: Path, tmp_path: Path, **overrides) -> argparse.Namespace:
         batch_size=2,
         lr=1e-3,
         timesteps=20,
+        schedule="cosine",
+        cosine_s=0.008,
+        max_beta=0.999,
+        beta_start=1e-4,
+        beta_end=2e-2,
         ema_decay=0.0,
         hidden_dim=16,
         num_layers=1,
@@ -158,11 +174,16 @@ def test_training_runs_and_records_the_scale_in_the_checkpoint(corpus, tmp_path,
     metadata = checkpoint["metadata"]
     assert metadata["sigma_data"] == pytest.approx(9.14)
     assert metadata["timesteps"] == 20
-    assert metadata["schedule"] == "cosine"
+    assert metadata["schedule"] == {"name": "cosine", "params": {"s": 0.008, "max_beta": 0.999}}
     assert metadata["time_dim"] == 8
     assert (metadata["knn"], metadata["cutoff"], metadata["num_basis"]) == (4, 10.0, 4)
     assert (metadata["backbone"], metadata["hidden_dim"], metadata["num_layers"]) == ("egnn", 16, 1)
     assert (metadata["node_dim"], metadata["edge_dim"]) == (len(RESIDUE_TYPES), 4)
+    assert metadata["pipeline"] == {
+        "builder": {"name": "KNNBuilder", "params": {"k": 4}},
+        "node_featurizers": [{"name": "ResidueTypeOneHot", "params": {}}],
+        "edge_featurizers": [{"name": "DistanceRBF", "params": {"num_basis": 4, "cutoff": 10.0}}],
+    }
     assert checkpoint["select_metric"] == "denoise_mse"
     assert math.isfinite(checkpoint["best_metric"])
     assert "denoise_mse" in capsys.readouterr().out
@@ -190,6 +211,44 @@ def test_the_checkpoint_metadata_is_enough_to_rebuild_the_model(corpus, tmp_path
 
     model = trainer.build_denoiser(pipeline, rebuilt_args)
     model.load_state_dict(checkpoint["model"], strict=True)
+
+
+@pytest.mark.parametrize("sampler, legacy", [("ddim", False), ("ddpm", True)])
+def test_sampler_cli_writes_backbones_from_training_checkpoint(corpus, tmp_path, monkeypatch, sampler, legacy):
+    splits_path = corpus / CHAIN_SET_SPLITS
+    splits = json.loads(splits_path.read_text(encoding="utf-8"))
+    splits["test"] = ["held_out"]
+    splits_path.write_text(json.dumps(splits), encoding="utf-8")
+    with (corpus / CHAIN_SET).open("a", encoding="utf-8") as records:
+        records.write(json.dumps(_chain("held_out", 8)) + "\n")
+    schedule = "cosine" if legacy else "linear"
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--schedule", schedule))
+    trainer.main()
+    checkpoint_path = tmp_path / "ckpt.pt"
+    if legacy:
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        keys = ("sigma_data", "timesteps", "time_dim", "knn", "cutoff", "num_basis")
+        checkpoint["metadata"] = {key: checkpoint["metadata"][key] for key in keys}
+        torch.save(checkpoint, checkpoint_path)
+
+    script = _SCRIPT.parents[1] / "samplers" / "cath_backbone_sample.py"
+    out = tmp_path / "samples"
+    result = subprocess.run(
+        [sys.executable, str(script), "--checkpoint", str(checkpoint_path), "--root", str(corpus),
+         "--chain", "held_out", "--out", str(out), "--sampler", sampler, "--samples", "2",
+         "--start-t", "3", "--steps", "2", "--device", "cpu"],
+        capture_output=True, text=True, check=True,
+    )
+    calls = 4 if sampler == "ddpm" else 2
+    assert f"{sampler.upper()}, {calls} steps" in result.stdout
+    paths = sorted(out.glob("*.pdb"))
+    assert [path.name for path in paths] == ["held_out_000.pdb", "held_out_001.pdb"]
+    backbones = [load_pdb(path) for path in paths]
+    for backbone in backbones:
+        assert backbone.pos.shape == (31, 3)
+        assert torch.isfinite(backbone.pos).all()
+        assert backbone.residue_type[0] == RESIDUE_TYPES.index("ALA")
+    assert not torch.equal(backbones[0].pos, backbones[1].pos)
 
 
 def test_run_manifest_records_resolved_config_and_best_validation(corpus, tmp_path, monkeypatch):
@@ -242,6 +301,75 @@ def test_the_recorded_graph_settings_are_the_ones_that_were_used(corpus, tmp_pat
     assert (metadata["knn"], metadata["num_basis"]) == (3, 6)
     assert metadata["cutoff"] == pytest.approx(7.5)
     assert (metadata["hidden_dim"], metadata["edge_dim"]) == (8, 6)
+    assert metadata["pipeline"]["builder"]["params"] == {"k": 3}
+    assert metadata["pipeline"]["edge_featurizers"][0]["params"] == {"num_basis": 6, "cutoff": 7.5}
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], {"name": "cosine", "params": {"s": 0.008, "max_beta": 0.999}}),
+        (["--cosine-s", "0.02", "--max-beta", "0.95"],
+         {"name": "cosine", "params": {"s": 0.02, "max_beta": 0.95}}),
+        (["--schedule", "linear"],
+         {"name": "linear", "params": {"beta_start": 1e-4, "beta_end": 2e-2}}),
+        (["--schedule", "linear", "--beta-start", "5e-4", "--beta-end", "0.05"],
+         {"name": "linear", "params": {"beta_start": 5e-4, "beta_end": 0.05}}),
+    ],
+)
+def test_the_schedule_spec_rebuilds_the_schedule_that_was_trained(corpus, tmp_path, monkeypatch, flags, expected):
+    """alpha_bar is what the sampler reads its algebra off, so the spec must pin it exactly.
+
+    cosine and linear reach wildly different alpha_bar at the same timesteps, and neither one
+    errors when rebuilt in place of the other, so compare the tensors rather than the names.
+    """
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, *flags))
+    trainer.main()
+    metadata = torch.load(tmp_path / "ckpt.pt", weights_only=False)["metadata"]
+
+    assert metadata["schedule"] == expected
+    spec = metadata["schedule"]
+    factory = {"cosine": cosine_beta_schedule, "linear": linear_beta_schedule}[spec["name"]]
+    rebuilt = factory(metadata["timesteps"], **spec["params"])
+    trained = trainer.build_schedule(_args(corpus, tmp_path, **{
+        "schedule": spec["name"],
+        "cosine_s": spec["params"].get("s", 0.008),
+        "max_beta": spec["params"].get("max_beta", 0.999),
+        "beta_start": spec["params"].get("beta_start", 1e-4),
+        "beta_end": spec["params"].get("beta_end", 2e-2),
+    }))
+    for field in ("betas", "alphas", "alpha_bars"):
+        torch.testing.assert_close(getattr(rebuilt, field), getattr(trained, field))
+
+
+def test_the_pipeline_spec_names_what_build_pipeline_builds(corpus, tmp_path):
+    """The spec is written by hand beside build_pipeline, so pin that the two agree.
+
+    Rebuilds each named component with its recorded arguments and compares against the pipeline
+    the trainer would construct: a component renamed or an argument dropped on one side only
+    shows up here rather than in a sampler, months later.
+    """
+    args = _args(corpus, tmp_path, knn=5, num_basis=7, cutoff=8.5)
+    built = trainer.build_pipeline(args)
+    spec = trainer.pipeline_spec(args)
+    classes = {
+        "KNNBuilder": KNNBuilder, "RadiusBuilder": RadiusBuilder,
+        "ResidueTypeOneHot": ResidueTypeOneHot, "SequenceSeparation": SequenceSeparation,
+        "DistanceRBF": DistanceRBF,
+    }
+    rebuild = lambda entry: classes[entry["name"]](**entry["params"])
+
+    assert type(rebuild(spec["builder"])) is type(built.builder)
+    assert rebuild(spec["builder"]).k == built.builder.k
+    assert [e["name"] for e in spec["node_featurizers"]] == [type(f).__name__ for f in built.node_featurizers]
+    assert [e["name"] for e in spec["edge_featurizers"]] == [type(f).__name__ for f in built.edge_featurizers]
+
+    rebuilt = GraphPipeline(
+        builder=rebuild(spec["builder"]),
+        node_featurizers=[rebuild(e) for e in spec["node_featurizers"]],
+        edge_featurizers=[rebuild(e) for e in spec["edge_featurizers"]],
+    )
+    assert (rebuilt.node_dim, rebuilt.edge_dim) == (built.node_dim, built.edge_dim)
 
 
 def test_download_is_not_attempted_without_the_flag(corpus, tmp_path, monkeypatch):

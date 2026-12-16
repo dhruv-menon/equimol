@@ -17,10 +17,8 @@ Equimol brings together equivariant neural networks, energy-based modelling and 
 
 The evaluation tools are model-agnostic: you can score predictions from any method using Cα coordinates alone.
 
-> **Sampling status**
-> No sampler currently ships. The deterministic and stochastic samplers are being rewritten against
-> the CATH checkpoint; the superseded tensor-based sampler was removed. Training and evaluation are
-> unaffected.
+Sample a CATH test chain's sequence from a trained checkpoint with DDIM or DDPM.
+The [sampler CLI](examples/samplers/cath_backbone_sample.py) starts from noise and writes one PDB per sample.
 
 ## Table of contents
 

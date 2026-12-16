@@ -51,7 +51,11 @@ claiming anything about behaviour, read the file or run the check. In particular
   and ~1 Å at `t = 50`. The budget is spent at high `t` (20 Å at `t = 800`), where it is also
   self-correcting. Low `low_t` does not decide bond geometry; don't optimise it first.
 - **Sampling must reproduce training**: multiply output by `metadata["sigma_data"]` for Ångströms,
-  and build the graph with the metadata's `knn`/`cutoff`/`num_basis`.
+  and build the graph with the metadata's `knn`/`cutoff`/`num_basis`. The trainer's
+  `checkpoint_metadata` now also records `backbone`/`hidden_dim`/`num_layers`/`node_dim`/
+  `edge_dim`/`schedule`, so `build_pipeline` and `build_denoiser` reconstruct a run from the
+  checkpoint alone. Checkpoints written before that carry only the first six keys — their width
+  and depth come off `backbone.input_projection.weight` and the `backbone.layers.<i>` keys.
 - `node_mask` reaches graph construction as of `4523a69`. Masked nodes are excluded *before*
   k-NN selection, not filtered after — filtering after costs a real node its kᵗʰ neighbour.
 - `0 * NaN = NaN`. Mask with `torch.where`, never multiplication.
