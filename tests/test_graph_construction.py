@@ -1,7 +1,6 @@
 import pytest
 import torch
 
-from equimol.graphs import backbone_atom_bond_graph
 from equimol.graphs import fully_connected_edges
 from equimol.graphs import knn_graph
 from equimol.graphs import radius_graph
@@ -43,37 +42,6 @@ def test_radius_and_knn_graph_shapes_are_sparse():
     assert knn_edges.shape == (2, 5)
     assert torch.all(batch[radius_edges[0]] == batch[radius_edges[1]])
     assert torch.all(batch[knn_edges[0]] == batch[knn_edges[1]])
-
-
-def test_backbone_atom_bond_graph_builds_directed_flattened_atom_topology():
-    edge_index = backbone_atom_bond_graph(2, directed=True)
-
-    expected = torch.tensor(
-        [
-            [0, 4, 1, 5, 2, 6, 2, 1, 5, 2, 6, 3, 7, 4],
-            [1, 5, 2, 6, 3, 7, 4, 0, 4, 1, 5, 2, 6, 2],
-        ]
-    )
-    assert torch.equal(edge_index, expected)
-
-
-def test_backbone_atom_bond_graph_supports_undirected_and_loops():
-    undirected = backbone_atom_bond_graph(1, directed=False, loop=False)
-    directed_loop = backbone_atom_bond_graph(1, directed=True, loop=True)
-
-    assert torch.equal(undirected, torch.tensor([[0, 1, 2], [1, 2, 3]]))
-    assert directed_loop.shape == torch.Size([2, 10])
-    assert torch.equal(directed_loop[:, -4:], torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]]))
-
-
-def test_backbone_atom_bond_graph_handles_empty_and_invalid_residue_counts():
-    edge_index = backbone_atom_bond_graph(0)
-
-    assert edge_index.shape == torch.Size([2, 0])
-    assert edge_index.dtype == torch.long
-
-    with pytest.raises(ValueError, match="num_residues"):
-        backbone_atom_bond_graph(-1)
 
 
 def test_knn_graph_handles_coincident_points():

@@ -54,11 +54,6 @@ from .qm9 import (
     prepare_qm9_batch,
     split_qm9,
 )
-from .protein import (
-    ProteinBackboneBatchConfig,
-    build_protein_backbone_graph,
-    prepare_protein_backbone_batch,
-)
 from .types import GeometricBatch
 
 __all__ = [
@@ -78,7 +73,6 @@ __all__ = [
     "KCAL_MOL_TO_MEV",
     "MD17_MOLECULES",
     "QM9_TARGETS",
-    "build_protein_backbone_graph",
     "build_radial_basis",
     "compute_energy_stats",
     "compute_target_stats",
@@ -91,10 +85,8 @@ __all__ = [
     "read_splits",
     "load_test_set",
     "prepare_md17_batch",
-    "prepare_protein_backbone_batch",
     "NUM_REPLICATES",
     "prepare_qm9_batch",
-    "ProteinBackboneBatchConfig",
     "read_replicates",
     "read_rmd17_split",
     "split_qm9",

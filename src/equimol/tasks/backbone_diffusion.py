@@ -96,7 +96,7 @@ class BackboneDiffusionTask:
         trainer = Trainer(model, task, optimizer, TrainerConfig(select_metric="denoise_mse"))
 
     Coordinates are atom-major over the four backbone atoms, matching
-    ``equimol.data.protein``: a protein of R residues is [4R, 3] ordered N, CA, C, O within each
+    ``equimol.data.cath``: a protein of R residues is [4R, 3] ordered N, CA, C, O within each
     residue. Diffusion runs over all four, not Cα alone, so the model has to learn backbone
     geometry rather than a bead chain.
 

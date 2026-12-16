@@ -19,7 +19,7 @@ import numpy as np
 import torch
 from biotite.structure.io import pdb
 
-from equimol.adapters.protein import BACKBONE_ATOMS
+from equimol.structure import BACKBONE_ATOMS
 from equimol.structure import ATOM_NAMES, RESIDUE_TYPES, UNK, Structure
 
 _ATOM_CODE = {name: i for i, name in enumerate(ATOM_NAMES)}

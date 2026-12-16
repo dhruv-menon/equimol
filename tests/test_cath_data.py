@@ -47,7 +47,7 @@ from equimol.data.cath import (
     read_chain_set,
     read_splits,
 )
-from equimol.adapters.protein import BACKBONE_ATOMS
+from equimol.structure import BACKBONE_ATOMS
 from equimol.structure import ATOM_NAMES, RESIDUE_TYPES, UNK, Structure, StructureBatch
 
 pytestmark = pytest.mark.data

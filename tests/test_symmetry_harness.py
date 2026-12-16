@@ -6,10 +6,8 @@ from equimol.graphs import fully_connected_edges
 from equimol.layers import AttentiveEGNNLayer, EGNNLayer, VectorEGNNLayer
 from equimol.models import (
     AttentiveEGNNRegressor,
-    EGNNCoordinateDenoiser,
     EGNNRegressor,
     IrrepEGNNRegressor,
-    VectorEGNNCoordinateDenoiser,
     VectorEGNNRegressor,
 )
 from equimol.testing import assert_equivariant, check_equivariance, random_orthogonal
@@ -56,15 +54,17 @@ def test_harness_distinguishes_rotations_from_reflections(graph):
 
 def test_harness_catches_pointwise_activation_on_vector_channels(graph):
     # Regression test for the original VectorEGNN vector_mlp (bias + SiLU on
-    # Cartesian components), which broke rotation equivariance.
+    # Cartesian components), which broke rotation equivariance. A vector channel
+    # that does not rotate with the input also breaks invariance of the readout
+    # built from it, so a scalar output still exposes the bug.
     h, x, edge_index = graph
-    model = VectorEGNNCoordinateDenoiser(
+    model = VectorEGNNRegressor(
         NODE_DIM, num_layers=2, hidden_dim=16, message_dim=16, vector_dim=8
     ).double().eval()
-    for layer in model.backbone.layers:
+    for layer in model.egnn.layers:
         layer.vector_mlp = nn.Sequential(nn.Linear(8, 8), nn.SiLU(), nn.Linear(8, 8)).double()
 
-    report = check_equivariance(lambda x: model(h, x, torch.tensor(10), edge_index), x)
+    report = check_equivariance(lambda x: model(h, x, edge_index), x, output="invariant")
     assert not report.passed
 
 
@@ -133,26 +133,3 @@ def test_regressor_energy_invariant_and_force_equivariant(graph, name):
             return -torch.autograd.grad(model(h, x_in, edge_index).sum(), x_in)[0]
 
     assert_equivariant(force, x, output="equivariant")
-
-
-# ----- coordinate denoisers (equivariant noise prediction) -----
-
-DENOISERS = {
-    "egnn": lambda: EGNNCoordinateDenoiser(NODE_DIM, num_layers=2, hidden_dim=16, message_dim=16),
-    "attentive-egnn": lambda: EGNNCoordinateDenoiser(
-        NODE_DIM, num_layers=2, hidden_dim=16, message_dim=16, attention=True
-    ),
-    "vector-egnn": lambda: VectorEGNNCoordinateDenoiser(
-        NODE_DIM, num_layers=2, hidden_dim=16, message_dim=16, vector_dim=8, vector_gate=False
-    ),
-    "vector-egnn-gated-attention": lambda: VectorEGNNCoordinateDenoiser(
-        NODE_DIM, num_layers=2, hidden_dim=16, message_dim=16, vector_dim=8, vector_gate=True, attention=True
-    ),
-}
-
-
-@pytest.mark.parametrize("name", DENOISERS)
-def test_denoiser_noise_prediction_is_e3_equivariant(graph, name):
-    h, x, edge_index = graph
-    model = DENOISERS[name]().double().eval()
-    assert_equivariant(lambda x: model(h, x, torch.tensor(10), edge_index), x, output="equivariant")
