@@ -55,7 +55,6 @@ markers = [
     "diffusion: diffusion schedules, corruption, and loss tests",
     "denoiser: coordinate denoising model tests",
     "equivariance: translation, rotation, and permutation symmetry tests",
-    "feature: molecular/protein feature construction tests",
     "geometry: geometric utility tests",
     "graph: graph construction tests",
     "pdb: PDB loading tests",

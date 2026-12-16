@@ -33,6 +33,10 @@ ATOM_NAMES: tuple[str, ...] = (
 )  # fmt: skip
 CA = ATOM_NAMES.index("CA")
 
+# The four backbone slots, in the atom-major order used for every protein in this package:
+# a chain of R residues is [4R, 3], with row 4r + s holding residue r's BACKBONE_ATOMS[s].
+BACKBONE_ATOMS: tuple[str, ...] = ("N", "CA", "C", "O")
+
 # The 20 standard residues in alphabetical order (AlphaFold's order), then UNK for any
 # other residue; protein `residue_type` codes index into this tuple.
 RESIDUE_TYPES: tuple[str, ...] = (

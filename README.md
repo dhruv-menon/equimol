@@ -18,13 +18,14 @@ Equimol brings together equivariant neural networks, energy-based modelling and 
 The evaluation tools are model-agnostic: you can score predictions from any method using Cα coordinates alone.
 
 > **Sampling status**
-> The backbone sampler generates a structure of a specified length from a trained checkpoint. Sampling alternative conformations conditioned on an input structure is in development.
+> No sampler currently ships. The deterministic and stochastic samplers are being rewritten against
+> the CATH checkpoint; the superseded tensor-based sampler was removed. Training and evaluation are
+> unaffected.
 
 ## Table of contents
 
 - [Installation](#installation)
 - [Getting started with ATLAS](#getting-started-with-atlas)
-- [Generating protein backbones](#generating-protein-backbones)
 - [Evaluation](#evaluation)
   - [Evaluate your own ensemble](#evaluate-your-own-ensemble)
   - [ATLAS benchmark](#atlas-benchmark)
@@ -87,22 +88,6 @@ The simulations agree closely on **which residues fluctuate most** (r = 0.994). 
 
 Open `6h49_A.pdb` in a molecular viewer to inspect the 100 aligned Cα conformations from the pooled replicates.
 
-## Generating protein backbones
-
-This example requires a checkpoint from the [backbone denoiser trainer](#train-a-backbone-denoiser). If you are starting from scratch, train the model first, then return here.
-
-Use the trained checkpoint to generate an 80-residue backbone with DDIM. The output PDB contains N, Cα, C and O coordinates. Add `--gif trajectory.gif` to visualise the denoising steps.
-
-```bash
-uv run python examples/samplers/protein_backbone_sample.py \
-    --checkpoint checkpoints/denoiser.pt \
-    --num-residues 80 \
-    --sampler ddim \
-    --output backbone.pdb
-```
-
-See the [denoising example](examples/samplers/protein_backbone_denoise.py) for an existing backbone.
-
 ## Evaluation
 
 ### Evaluate your own ensemble
@@ -144,15 +129,18 @@ The [evaluation protocol](docs/evaluation-protocol.md) specifies 250 predictions
 
 ### Train a backbone denoiser
 
-Train a coordinate denoiser on a directory containing at least two protein PDB files for the training and validation split. Replace `data/pdb` with your directory. The trainer saves the best validation checkpoint and a separate `.last.pt` checkpoint.
+Train a coordinate denoiser on the CATH 4.2 chain set. `--download` fetches the chain set on the
+first run. The trainer saves the best validation checkpoint, a separate `.last.pt`, and a metrics
+CSV beside them.
 
 ```bash
-uv run python examples/trainers/protein_backbone_denoiser.py \
-    --pdb-dir data/pdb \
-    --checkpoint-path checkpoints/denoiser.pt
+uv run python examples/trainers/cath_backbone_diffusion.py \
+    --root data/cath4.2 --download \
+    --epochs 100 --device cuda \
+    --checkpoint-path checkpoints/cath_denoiser.pt
 ```
 
-Pass `checkpoints/denoiser.pt` to the [sampler](#generating-protein-backbones) after training.
+The checkpoint records the coordinate scale and graph settings sampling has to reproduce.
 
 ### Build an equivariant model
 

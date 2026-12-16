@@ -43,8 +43,7 @@ from urllib.request import urlopen
 import torch
 from torch.utils.data import Dataset
 
-from equimol.adapters.protein import BACKBONE_ATOMS
-from equimol.structure import ATOM_NAMES, UNK, Structure
+from equimol.structure import ATOM_NAMES, BACKBONE_ATOMS, UNK, Structure
 
 CHAIN_SET = "chain_set.jsonl"
 CHAIN_SET_SPLITS = "chain_set_splits.json"

@@ -4,7 +4,7 @@ The contract these pin down: the model sees noisy coordinates and only noisy coo
 atoms of a protein sit at one noise level, absent atoms are excluded from the loss and the centre
 of mass, and validation does not move between epochs for reasons unrelated to the model.
 
-Coordinates are atom-major over N, CA, C, O, matching equimol.data.protein.
+Coordinates are atom-major over N, CA, C, O, matching equimol.data.cath.
 """
 
 from __future__ import annotations
