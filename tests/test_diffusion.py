@@ -8,10 +8,273 @@ from equimol.diffusion import (
     cosine_beta_schedule,
     linear_beta_schedule,
     q_sample_coordinates,
+    sample_backbone_coordinates,
     sample_coordinate_noise,
 )
+from equimol.diffusion.sampling import _ddim_update, _ddpm_update
+from equimol.graphs import GraphBatch
+from equimol.structure import Structure, StructureBatch
+from equimol.training import to_device
 
 pytestmark = pytest.mark.diffusion
+
+
+@pytest.mark.parametrize("timestep", [0, 1])
+def test_ddpm_update_matches_forward_posterior(timestep):
+    schedule = linear_beta_schedule(2, beta_start=0.2, beta_end=0.4)
+    clean = torch.tensor([[0.2, 0.5, -0.3]])
+    epsilon = torch.tensor([[0.7, -0.4, 0.1]])
+    alpha_bar = schedule.alpha_bars[timestep]
+    noisy = alpha_bar.sqrt() * clean + (1 - alpha_bar).sqrt() * epsilon
+    reverse_noise = torch.tensor([[0.3, 0.6, -0.2]]) if timestep else None
+
+    expected = clean
+    if timestep:
+        beta = schedule.betas[timestep]
+        alpha = schedule.alphas[timestep]
+        previous_alpha_bar = schedule.alpha_bars[timestep - 1]
+        variance = beta * (1 - previous_alpha_bar) / (1 - alpha_bar)
+        expected = (
+            beta * previous_alpha_bar.sqrt() / (1 - alpha_bar) * clean
+            + alpha.sqrt() * variance / beta * noisy
+            + variance.sqrt() * reverse_noise
+        )
+
+    torch.testing.assert_close(
+        _ddpm_update(noisy, epsilon, timestep, schedule, reverse_noise), expected
+    )
+
+
+@pytest.mark.parametrize(("timestep", "previous_timestep"), [(0, -1), (1, 0), (4, 2)])
+def test_ddim_update_recovers_previous_state_with_exact_noise(timestep, previous_timestep):
+    schedule = linear_beta_schedule(5, beta_start=0.2, beta_end=0.4)
+    clean = torch.tensor([[0.2, 0.5, -0.3]])
+    epsilon = torch.tensor([[0.7, -0.4, 0.1]])
+    noisy, _ = q_sample_coordinates(
+        clean, torch.tensor(timestep), schedule, noise=epsilon, center=False
+    )
+    expected = clean
+    if previous_timestep >= 0:
+        expected, _ = q_sample_coordinates(
+            clean, torch.tensor(previous_timestep), schedule, noise=epsilon, center=False
+        )
+
+    torch.testing.assert_close(
+        _ddim_update(noisy, epsilon, timestep, previous_timestep, schedule), expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("sampler", "start_t", "timesteps", "message"),
+    [
+        ("ddim", 5, None, "within the diffusion schedule"),
+        ("ddim", 4, [], "start at start_t"),
+        ("ddim", 4, [3, 0], "start at start_t"),
+        ("ddim", 4, [4, 1], "end at 0"),
+        ("ddim", 4, [4, 2.5, 0], "contain integers"),
+        ("ddim", 4, [4, 2, 3, 0], "strictly descending"),
+        ("ddim", 4, [4, 2, 2, 0], "strictly descending"),
+        ("ddpm", 4, [4, 2, 0], "only supported for DDIM"),
+        ("ddpm", 4, [4, 3, 2, 1, 0], "only supported for DDIM"),
+    ],
+)
+def test_backbone_sampler_rejects_invalid_timesteps(sampler, start_t, timesteps, message):
+    pos = torch.zeros(4, 3)
+    structures = StructureBatch.from_structures([Structure(pos, torch.tensor([7, 6, 6, 8]))])
+
+    def unexpected_call(*args):
+        pytest.fail("Invalid timesteps must be rejected before featurizing or denoising")
+
+    with pytest.raises(ValueError, match=message):
+        sample_backbone_coordinates(
+            unexpected_call, unexpected_call, structures, pos, linear_beta_schedule(5),
+            start_t=start_t, sampler=sampler, timesteps=timesteps,
+        )
+
+
+@pytest.mark.parametrize(
+    ("sampler", "timesteps", "expected_steps", "uses_rng"),
+    [
+        ("ddim", [4, 2, 0], [4, 2, 0], False),
+        ("ddpm", None, [4, 3, 2, 1, 0], True),
+        ("ddpm", None, [0], False),
+    ],
+)
+def test_backbone_sampler_rebuilds_centered_graphs(sampler, timesteps, expected_steps, uses_rng):
+    pos = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    pos[-1] = float("nan")
+    mask = torch.tensor([True, True, True, False])
+    elements = torch.tensor([7, 6, 6, 8])
+    structures = StructureBatch.from_structures([
+        Structure(pos, elements, node_mask=mask),
+        Structure(pos + 10, elements, node_mask=mask),
+    ])
+    states = []
+    steps = []
+
+    def assert_centered(values):
+        reshaped = values.reshape(2, 4, 3)
+        torch.testing.assert_close(reshaped[:, mask].mean(dim=1), torch.zeros(2, 3), atol=1e-6, rtol=0)
+        torch.testing.assert_close(reshaped[:, ~mask], torch.zeros(2, 1, 3))
+
+    def featurize(batch):
+        assert_centered(batch.pos)
+        states.append(batch.pos.clone())
+        return GraphBatch(
+            h=batch.pos.new_zeros((8, 1)), x=batch.pos, edge_index=torch.empty((2, 0), dtype=torch.long),
+            batch=batch.batch, num_graphs=batch.num_structures, node_mask=batch.node_mask,
+        )
+
+    def predict(graph, model_t):
+        assert model_t.shape == (2,) and model_t.dtype == torch.long
+        assert torch.equal(model_t, model_t[:1].expand_as(model_t))
+        steps.append(model_t[0].item())
+        return torch.zeros_like(graph.x)
+
+    generator = torch.Generator().manual_seed(3)
+    rng_before = generator.get_state()
+    result = sample_backbone_coordinates(
+        predict, featurize, structures, structures.pos, linear_beta_schedule(5),
+        start_t=expected_steps[0], sampler=sampler, timesteps=timesteps, generator=generator,
+    )
+
+    assert steps == expected_steps
+    assert len(states) == len(expected_steps)
+    if len(states) > 1:
+        assert not torch.equal(states[0], states[1])
+    assert torch.equal(rng_before, generator.get_state()) is (not uses_rng)
+    assert_centered(result)
+
+
+def _oracle_batch(dtype=torch.float64):
+    """Two chains, the second missing a backbone oxygen, with NaN in the absent slot."""
+    pos = torch.arange(12, dtype=dtype).reshape(4, 3)
+    elements = torch.tensor([7, 6, 6, 8])
+    absent = torch.ones(4, dtype=torch.bool)
+    absent[3] = False
+    holed = pos.clone()
+    holed[3] = float("nan")
+    return StructureBatch.from_structures([
+        Structure(pos, elements, node_mask=torch.ones(4, dtype=torch.bool)),
+        Structure(holed + 10, elements, node_mask=absent),
+    ])
+
+
+def _oracle_featurize(batch):
+    return GraphBatch(
+        h=batch.pos.new_zeros((batch.pos.shape[0], 1)), x=batch.pos,
+        edge_index=torch.empty((2, 0), dtype=torch.long), batch=batch.batch,
+        num_graphs=batch.num_structures, node_mask=batch.node_mask,
+    )
+
+
+def _centered(values, structures):
+    """x0 as the sampler returns it: per-structure mean over present atoms removed, slots zeroed."""
+    mask = structures.node_mask[:, None]
+    present = torch.where(mask, values, torch.zeros_like(values))
+    sums = torch.zeros(structures.num_structures, 3, dtype=values.dtype).index_add_(0, structures.batch, present)
+    counts = torch.zeros(structures.num_structures, 1, dtype=values.dtype).index_add_(
+        0, structures.batch, mask.to(values.dtype)
+    )
+    return torch.where(mask, present - (sums / counts)[structures.batch], torch.zeros_like(values))
+
+
+@pytest.mark.parametrize("timesteps", [None, [40, 27, 9, 0], [40, 0]])
+def test_backbone_sampler_recovers_x0_from_exact_noise(timesteps):
+    """A denoiser returning the true epsilon must invert the forward process, on any DDIM grid.
+
+    The step algebra is checked per update elsewhere; this pins the loop that composes them,
+    where a wrong prev_t or a dropped final step would otherwise pass unnoticed.
+    """
+    schedule = cosine_beta_schedule(50, dtype=torch.float64)
+    structures = _oracle_batch()
+    x0 = _centered(structures.pos.nan_to_num(), structures)
+    epsilon = _centered(torch.randn(8, 3, generator=torch.Generator().manual_seed(5), dtype=torch.float64), structures)
+    start_t = 40
+    x_start, _ = q_sample_coordinates(
+        x0, torch.tensor(start_t), schedule, batch=structures.batch, noise=epsilon, center=False
+    )
+
+    recovered = sample_backbone_coordinates(
+        lambda graph, model_t: epsilon, _oracle_featurize, structures, x_start, schedule,
+        start_t=start_t, sampler="ddim", timesteps=timesteps,
+    )
+
+    torch.testing.assert_close(recovered, x0, atol=1e-10, rtol=0)
+    assert not recovered.isnan().any()
+    assert bool((recovered[~structures.node_mask] == 0).all())
+
+
+def test_backbone_sampler_is_rotation_equivariant():
+    """Rotating the state and the predicted noise rotates the samples: epsilon lives in coordinates."""
+    schedule = cosine_beta_schedule(50, dtype=torch.float64)
+    structures = _oracle_batch()
+    x_start = _centered(torch.randn(8, 3, generator=torch.Generator().manual_seed(1), dtype=torch.float64), structures)
+    epsilon = _centered(torch.randn(8, 3, generator=torch.Generator().manual_seed(2), dtype=torch.float64), structures)
+    angle = torch.tensor(0.7, dtype=torch.float64)
+    rotation = torch.tensor([
+        [1.0, 0.0, 0.0],
+        [0.0, torch.cos(angle), -torch.sin(angle)],
+        [0.0, torch.sin(angle), torch.cos(angle)],
+    ], dtype=torch.float64)
+
+    def sample(structures, state, noise):
+        return sample_backbone_coordinates(
+            lambda graph, model_t: noise, _oracle_featurize, structures, state, schedule,
+            start_t=20, sampler="ddim",
+        )
+
+    plain = sample(structures, x_start, epsilon)
+    turned = sample(structures.with_pos(structures.pos @ rotation.T), x_start @ rotation.T, epsilon @ rotation.T)
+
+    torch.testing.assert_close(turned, plain @ rotation.T, atol=1e-12, rtol=0)
+
+
+def _ddpm_sample(structures, x_start, schedule, seed, device="cpu"):
+    return sample_backbone_coordinates(
+        lambda graph, model_t: torch.zeros_like(graph.x), _oracle_featurize, structures,
+        x_start, schedule, start_t=5, sampler="ddpm",
+        generator=torch.Generator(device=device).manual_seed(seed),
+    )
+
+
+def test_backbone_sampler_ddpm_is_reproducible_from_a_seed():
+    """One seed, one ensemble: the only entropy a DDPM run adds is the generator's."""
+    schedule = cosine_beta_schedule(10, dtype=torch.float32)
+    structures = _oracle_batch(dtype=torch.float32)
+    x_start = _centered(torch.zeros(8, 3), structures)
+
+    repeated = (_ddpm_sample(structures, x_start, schedule, 11) for _ in range(2))
+    torch.testing.assert_close(*repeated)
+    assert not torch.equal(
+        _ddpm_sample(structures, x_start, schedule, 11),
+        _ddpm_sample(structures, x_start, schedule, 12),
+    )
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() or torch.backends.mps.is_available()),
+    reason="needs an accelerator to put the generator on a different device from the model",
+)
+def test_backbone_sampler_accepts_a_cpu_generator_on_an_accelerator():
+    """torch.randn wants the generator's own device, and the obvious caller seeds one on the CPU.
+
+    Skipped on a CPU-only runner, where the two devices coincide and nothing is exercised.
+    """
+    device = "cuda" if torch.cuda.is_available() else "mps"
+    schedule = cosine_beta_schedule(10, dtype=torch.float32)
+    structures = to_device(_oracle_batch(dtype=torch.float32), device)
+    x_start = _centered(torch.zeros(8, 3), _oracle_batch(dtype=torch.float32)).to(device)
+
+    moved = _ddpm_sample(structures, x_start, schedule, 11)
+    assert moved.device.type == device
+    # The same CPU seed reproduces the run wherever the model ran.
+    on_cpu = _ddpm_sample(
+        _oracle_batch(dtype=torch.float32),
+        _centered(torch.zeros(8, 3), _oracle_batch(dtype=torch.float32)),
+        schedule, 11,
+    )
+    torch.testing.assert_close(moved.cpu(), on_cpu, atol=1e-6, rtol=0)
 
 
 def test_linear_beta_schedule_returns_expected_shapes_and_values():
