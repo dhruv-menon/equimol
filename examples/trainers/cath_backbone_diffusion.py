@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
+import math
 from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
+from equimol.backbones import available as backbone_names
 from equimol.backbones import build as build_backbone
 from equimol.data.cath import CATHBackbones, download_chain_set
 from equimol.diffusion import cosine_beta_schedule
@@ -130,6 +133,64 @@ def build_loaders(args: argparse.Namespace) -> tuple[DataLoader, DataLoader]:
     )
 
 
+def build_pipeline(args: argparse.Namespace) -> GraphPipeline:
+    """Build the graph pipeline described by the graph arguments."""
+    return GraphPipeline(
+        builder=KNNBuilder(k=args.knn),
+        node_featurizers=[ResidueTypeOneHot()],
+        edge_featurizers=[DistanceRBF(num_basis=args.num_basis, cutoff=args.cutoff)],
+    )
+
+
+def build_denoiser(pipeline: GraphPipeline, args: argparse.Namespace) -> BackboneDenoiser:
+    """Build the timestep-conditioned denoiser for ``pipeline``'s feature widths.
+
+    The backbone reads ``pipeline.node_dim + args.time_dim`` node features, since
+    BackboneDenoiser concatenates the timestep embedding onto h.
+    """
+    backbone = build_backbone(
+        args.backbone,
+        in_dim=pipeline.node_dim + args.time_dim,
+        edge_dim=pipeline.edge_dim,
+        hidden_dim=args.hidden_dim,
+        num_layers=args.num_layers,
+    )
+    return BackboneDenoiser(backbone, time_dim=args.time_dim)
+
+
+def checkpoint_metadata(
+    args: argparse.Namespace,
+    task: BackboneDiffusionTask,
+    pipeline: GraphPipeline,
+) -> dict[str, object]:
+    """Everything a sampler needs to rebuild this run from the checkpoint alone.
+
+    Enough to reconstruct the model and the graph it was trained on: ``build_denoiser`` and
+    ``build_pipeline`` take their arguments from these keys, so a sampler can reproduce both
+    without being told the command line. ``node_dim`` and ``edge_dim`` are recorded as well,
+    so a loader can check the featurizers it rebuilt still produce the widths the weights
+    expect rather than failing later on a shape mismatch.
+
+    Sampling must also reproduce the coordinate scale and the schedule: a mismatch in
+    ``sigma_data`` yields structures that look plausible at the wrong size, and a mismatch in
+    ``timesteps`` or ``schedule`` puts every alpha_bar at the wrong index.
+    """
+    return {
+        "sigma_data": task.sigma_data,
+        "timesteps": args.timesteps,
+        "schedule": "cosine",
+        "time_dim": args.time_dim,
+        "knn": args.knn,
+        "cutoff": args.cutoff,
+        "num_basis": args.num_basis,
+        "backbone": args.backbone,
+        "hidden_dim": args.hidden_dim,
+        "num_layers": args.num_layers,
+        "node_dim": pipeline.node_dim,
+        "edge_dim": pipeline.edge_dim,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, required=True, help="directory holding the two chain-set files")
@@ -144,6 +205,8 @@ def main() -> None:
                         help="0 disables EMA; validation otherwise scores the EMA copy, which "
                              "lags the live weights badly over a short run")
 
+    parser.add_argument("--backbone", default="egnn", choices=backbone_names(),
+                        help="which registered backbone to train")
     parser.add_argument("--hidden-dim", type=int, default=128)
     parser.add_argument("--num-layers", type=int, default=6)
     parser.add_argument("--time-dim", type=int, default=32)
@@ -163,6 +226,22 @@ def main() -> None:
 
     torch.manual_seed(args.seed)
     device = pick_device(args.device)
+    run_path = args.checkpoint_path.with_suffix(".run.json")
+    run_path.parent.mkdir(parents=True, exist_ok=True)
+    run_config = {
+        **vars(args),
+        "root": str(args.root),
+        "checkpoint_path": str(args.checkpoint_path),
+        "device": str(device),
+    }
+    run = {"config": run_config, "results": None}
+
+    def write_run() -> None:
+        temporary = run_path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(run, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        temporary.replace(run_path)
+
+    write_run()
     # Before the download and the data, so a run that dies on either still says what it was.
     print(banner(f"backbone diffusion on CATH · {device}", f"root {args.root}"))
 
@@ -171,20 +250,8 @@ def main() -> None:
     loader, val_loader = build_loaders(args)
     print(f"{len(loader.dataset)} training chains, {len(val_loader.dataset)} validation, on {device}")
 
-    pipeline = GraphPipeline(
-        builder=KNNBuilder(k=args.knn),
-        node_featurizers=[ResidueTypeOneHot()],
-        edge_featurizers=[DistanceRBF(num_basis=args.num_basis, cutoff=args.cutoff)],
-    ).to(device)
-
-    backbone = build_backbone(
-        "egnn",
-        in_dim=pipeline.node_dim + args.time_dim,
-        edge_dim=pipeline.edge_dim,
-        hidden_dim=args.hidden_dim,
-        num_layers=args.num_layers,
-    )
-    model = BackboneDenoiser(backbone, time_dim=args.time_dim).to(device)
+    pipeline = build_pipeline(args).to(device)
+    model = build_denoiser(pipeline, args).to(device)
     task = BackboneDiffusionTask(pipeline, cosine_beta_schedule(args.timesteps))
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
@@ -213,23 +280,31 @@ def main() -> None:
             ema_decay=args.ema_decay or None,
         ),
         device=device,
-        # Sampling must use the same coordinate scale and schedule length, and a mismatch yields
-        # structures that look plausible at the wrong size.
-        metadata={
-            "sigma_data": task.sigma_data,
-            "timesteps": args.timesteps,
-            "time_dim": args.time_dim,
-            "knn": args.knn,
-            "cutoff": args.cutoff,
-            "num_basis": args.num_basis,
-        },
+        metadata=checkpoint_metadata(args, task, pipeline),
         on_validation=report,
     )
 
     result = trainer.fit(progress, val_loader)
 
+    best_row = next((row for row in result.history if row["epoch"] == result.best_epoch), {})
+    run["results"] = {
+        "best_epoch": result.best_epoch or None,
+        "validation_metrics": {
+            name: value if math.isfinite(value) else None
+            for name, value in best_row.items()
+            if name not in ("epoch", "train_loss", "wall_time")
+        },
+        "wall_time_seconds": result.wall_time,
+        "artifacts": {
+            "best_checkpoint": trainer.best.name if result.best_epoch else None,
+            "last_checkpoint": trainer.last.name,
+            "metrics_csv": metrics_path.name,
+        },
+    }
+    write_run()
+
     print(f"best denoise_mse {result.best_metric:.5f} at epoch {result.best_epoch}")
-    print(f"checkpoint {args.checkpoint_path}, metrics {metrics_path}")
+    print(f"checkpoint {args.checkpoint_path}, metrics {metrics_path}, run {run_path}")
 
 
 if __name__ == "__main__":

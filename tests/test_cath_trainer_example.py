@@ -18,7 +18,7 @@ import pytest
 import torch
 
 from equimol.data.cath import CHAIN_SET, CHAIN_SET_SPLITS
-from equimol.structure import StructureBatch
+from equimol.structure import RESIDUE_TYPES, StructureBatch
 from equimol.utils.banner import ART
 
 pytestmark = pytest.mark.training
@@ -155,12 +155,93 @@ def test_training_runs_and_records_the_scale_in_the_checkpoint(corpus, tmp_path,
     trainer.main()
 
     checkpoint = torch.load(tmp_path / "ckpt.pt", weights_only=False)
-    assert checkpoint["metadata"]["sigma_data"] == pytest.approx(9.14)
-    assert checkpoint["metadata"]["timesteps"] == 20
-    assert checkpoint["metadata"]["time_dim"] == 8
+    metadata = checkpoint["metadata"]
+    assert metadata["sigma_data"] == pytest.approx(9.14)
+    assert metadata["timesteps"] == 20
+    assert metadata["schedule"] == "cosine"
+    assert metadata["time_dim"] == 8
+    assert (metadata["knn"], metadata["cutoff"], metadata["num_basis"]) == (4, 10.0, 4)
+    assert (metadata["backbone"], metadata["hidden_dim"], metadata["num_layers"]) == ("egnn", 16, 1)
+    assert (metadata["node_dim"], metadata["edge_dim"]) == (len(RESIDUE_TYPES), 4)
     assert checkpoint["select_metric"] == "denoise_mse"
     assert math.isfinite(checkpoint["best_metric"])
     assert "denoise_mse" in capsys.readouterr().out
+
+
+def test_the_checkpoint_metadata_is_enough_to_rebuild_the_model(corpus, tmp_path, monkeypatch):
+    """A sampler gets the checkpoint and nothing else, so the metadata must stand on its own.
+
+    Rebuilds the pipeline and the denoiser from the recorded keys alone -- no command line, no
+    inferring widths from the weights -- and loads the state dict with strict=True, which fails
+    on any missing, unexpected or mis-shaped parameter.
+    """
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path))
+    trainer.main()
+    checkpoint = torch.load(tmp_path / "ckpt.pt", weights_only=False)
+    metadata = checkpoint["metadata"]
+
+    rebuilt_args = argparse.Namespace(
+        knn=metadata["knn"], num_basis=metadata["num_basis"], cutoff=metadata["cutoff"],
+        backbone=metadata["backbone"], hidden_dim=metadata["hidden_dim"],
+        num_layers=metadata["num_layers"], time_dim=metadata["time_dim"],
+    )
+    pipeline = trainer.build_pipeline(rebuilt_args)
+    assert (pipeline.node_dim, pipeline.edge_dim) == (metadata["node_dim"], metadata["edge_dim"])
+
+    model = trainer.build_denoiser(pipeline, rebuilt_args)
+    model.load_state_dict(checkpoint["model"], strict=True)
+
+
+def test_run_manifest_records_resolved_config_and_best_validation(corpus, tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--epochs", "2", "--seed", "17"))
+    trainer.main()
+
+    run = json.loads((tmp_path / "ckpt.run.json").read_text(encoding="utf-8"))
+    assert run["config"]["root"] == str(corpus)
+    assert run["config"]["seed"] == 17
+    assert run["config"]["epochs"] == 2
+    assert run["config"]["device"] == "cpu"
+    assert run["config"]["hidden_dim"] == 16
+    checkpoint = torch.load(tmp_path / "ckpt.last.pt", map_location="cpu", weights_only=True)
+    results = run["results"]
+    assert results["best_epoch"] == checkpoint["best_epoch"]
+    assert results["wall_time_seconds"] >= checkpoint["wall_time"] > 0
+    best_row = next(row for row in checkpoint["history"] if row["epoch"] == results["best_epoch"])
+    assert set(results["validation_metrics"]) == {"denoise_mse", "denoise_mse_low_t", "denoise_mse_high_t"}
+    for name, value in results["validation_metrics"].items():
+        expected = best_row[name]
+        assert value == (expected if math.isfinite(expected) else None)
+    assert results["artifacts"] == {
+        "best_checkpoint": "ckpt.pt", "last_checkpoint": "ckpt.last.pt", "metrics_csv": "ckpt.metrics.csv",
+    }
+    assert all((tmp_path / name).is_file() for name in results["artifacts"].values())
+
+
+def test_run_manifest_records_config_before_loading_data(corpus, tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path))
+
+    def unavailable(args):
+        raise RuntimeError("data unavailable")
+
+    monkeypatch.setattr(trainer, "build_loaders", unavailable)
+    with pytest.raises(RuntimeError, match="data unavailable"):
+        trainer.main()
+
+    run = json.loads((tmp_path / "ckpt.run.json").read_text(encoding="utf-8"))
+    assert run["config"]["batch_size"] == 2
+    assert run["results"] is None
+
+
+def test_the_recorded_graph_settings_are_the_ones_that_were_used(corpus, tmp_path, monkeypatch):
+    """The metadata must follow the run, not the defaults: a stale key is worse than none."""
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--knn", "3", "--num-basis", "6",
+                                          "--cutoff", "7.5", "--hidden-dim", "8"))
+    trainer.main()
+    metadata = torch.load(tmp_path / "ckpt.pt", weights_only=False)["metadata"]
+
+    assert (metadata["knn"], metadata["num_basis"]) == (3, 6)
+    assert metadata["cutoff"] == pytest.approx(7.5)
+    assert (metadata["hidden_dim"], metadata["edge_dim"]) == (8, 6)
 
 
 def test_download_is_not_attempted_without_the_flag(corpus, tmp_path, monkeypatch):

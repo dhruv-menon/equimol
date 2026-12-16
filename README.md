@@ -131,7 +131,8 @@ The [evaluation protocol](docs/evaluation-protocol.md) specifies 250 predictions
 
 Train a coordinate denoiser on the CATH 4.2 chain set. `--download` fetches the chain set on the
 first run. The trainer saves the best validation checkpoint, a separate `.last.pt`, and a metrics
-CSV beside them.
+CSV beside them. The `<checkpoint-stem>.run.json` manifest records the resolved configuration at
+launch and adds the best validation results, wall time, and artifact filenames after training.
 
 ```bash
 uv run python examples/trainers/cath_backbone_diffusion.py \
