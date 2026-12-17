@@ -29,3 +29,6 @@ notebooks/
 # Anchored, or these would also match src/equimol/data/.
 /data/
 /results/
+
+# Internal research notes (held back until publication)
+/notes/

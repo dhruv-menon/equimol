@@ -53,10 +53,10 @@ claiming anything about behaviour, read the file or run the check. In particular
   `ᾱ₉₉₉ = 2.4e-9`, so `x0_hat = (x_t - √(1-ᾱ)ε̂)/√ᾱ` scales by 2.0e4 and the first step amplifies
   by `√(ᾱ₉₉₈/ᾱ₉₉₉)` = **31.6×**. Start at the largest `t` with `ᾱ_t` above ~1e-4 (`t ≈ 990`);
   at `ᾱ = 2e-4` the state is still 99.99% noise. Clamp `ᾱ` in that denominator, not just `1 - ᾱ`.
-- **Where the sampling error actually lives.** ε-error at low `t` is divided down by
-  `√((1-ᾱ)/ᾱ)` on its way to coordinates: at `denoise_mse_low_t` 1.64 that is 0.08 Å at `t = 0`
-  and ~1 Å at `t = 50`. The budget is spent at high `t` (20 Å at `t = 800`), where it is also
-  self-correcting. Low `low_t` does not decide bond geometry; don't optimise it first.
+- **`--sampler` defaults to `ddpm`.** The two samplers are not interchangeable on this model:
+  sampled geometry differs substantially between them, so never compare a number from one
+  against a number from the other. Seed variance on sampled geometry is large; average at
+  least 5 seeds before believing any change. Measurements in `notes/` (untracked).
 - **Sampling must reproduce training**: multiply output by `metadata["sigma_data"]` for Ångströms,
   and build the graph with the metadata's `knn`/`cutoff`/`num_basis`. The trainer's
   `checkpoint_metadata` now also records `backbone`/`hidden_dim`/`num_layers`/`node_dim`/
@@ -70,7 +70,7 @@ claiming anything about behaviour, read the file or run the check. In particular
 
 ## Tests
 
-- `pytest -q` — 881 passing. Markers in `pyproject.toml`; every one is in use.
+- `pytest -q` — 890 passing. Markers in `pyproject.toml`; every one is in use.
 - **Validate tests by planting bugs**: mutate the implementation, confirm the test fails, always
   with a no-op control. A test that cannot fail is worse than no test.
 - Don't assert on docstrings, and remember `runtime_checkable` Protocols with only `__call__`

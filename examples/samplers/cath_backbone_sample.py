@@ -241,9 +241,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--chain", default=None, help="test-split chain name; default is the first")
     parser.add_argument("--samples", type=int, default=8, help="conformations to draw for that chain")
 
-    parser.add_argument("--sampler", choices=["ddim", "ddpm"], default="ddim",
-                        help="ddim is deterministic given --seed and strides; ddpm is stochastic "
-                             "and walks every timestep")
+    parser.add_argument("--sampler", choices=["ddpm", "ddim"], default="ddpm",
+                        help="ddpm is stochastic and walks every timestep; ddim is deterministic "
+                             "given --seed and strides, and gives different geometry")
     parser.add_argument("--steps", type=int, default=50, help="DDIM grid size; ignored for ddpm")
     parser.add_argument("--start-t", type=int, default=None,
                         help="default is the largest timestep above --alpha-bar-floor")
