@@ -141,6 +141,10 @@ uv run python examples/trainers/cath_backbone_diffusion.py \
 
 The checkpoint records the coordinate scale and graph settings sampling has to reproduce.
 
+To ablate bond-length supervision, add `--bond-loss-weight 0.05 --bond-min-alpha-bar 0.25`
+and use a new checkpoint path. `--grad-clip 1.0` enables clipping and logs the peak pre-clip
+gradient norm. The metrics CSV records both loss terms when bond supervision is enabled.
+
 ### Build an equivariant model
 
 Use `target` from [the ATLAS example](#getting-started-with-atlas) to build a 16-nearest-neighbour graph. Each node encodes residue identity and each edge encodes distance using 32 radial basis functions.

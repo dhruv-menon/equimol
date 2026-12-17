@@ -469,6 +469,31 @@ def test_every_validation_row_reaches_the_metrics_csv(corpus, tmp_path, monkeypa
     assert all(math.isfinite(float(row["denoise_mse"])) for row in rows)
 
 
+def test_training_with_bond_loss_logs_components_and_gradient_peak(corpus, tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.argv", _argv(
+        corpus, tmp_path, "--epochs", "2", "--bond-loss-weight", "0.05",
+        "--bond-min-alpha-bar", "0.01", "--grad-clip", "0.01",
+    ))
+    trainer.main()
+
+    with (tmp_path / "ckpt.metrics.csv").open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 2
+    for row in rows:
+        bond = float(row["train_bond_loss"])
+        assert bond > 0
+        assert float(row["train_loss"]) == pytest.approx(float(row["train_noise_mse"]) + 0.05 * bond)
+        assert float(row["train_grad_norm_max"]) > 0.01
+
+    run = json.loads((tmp_path / "ckpt.run.json").read_text(encoding="utf-8"))
+    assert run["config"]["bond_loss_weight"] == 0.05
+    assert run["config"]["bond_min_alpha_bar"] == 0.01
+    assert run["config"]["grad_clip"] == 0.01
+    assert set(run["results"]["validation_metrics"]) == {
+        "denoise_mse", "denoise_mse_low_t", "denoise_mse_high_t",
+    }
+
+
 def test_the_metrics_csv_carries_one_header(corpus, tmp_path, monkeypatch):
     """Appending per row must not re-write the header each time."""
     monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--epochs", "2"))

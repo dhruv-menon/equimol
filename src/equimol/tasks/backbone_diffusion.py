@@ -12,13 +12,14 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any, Protocol, runtime_checkable
 
 import torch
 
 from equimol.diffusion.corruption import q_sample_coordinates
-from equimol.diffusion.losses import coordinate_noise_mse
+from equimol.diffusion.losses import backbone_bond_loss, coordinate_noise_mse
 from equimol.diffusion.schedules import DiffusionSchedule
 from equimol.graphs.batch import GraphBatch
 from equimol.training import to_device
@@ -130,6 +131,8 @@ class BackboneDiffusionTask:
         *,
         sigma_data: float = SIGMA_DATA,
         center: bool = True,
+        bond_loss_weight: float = 0.0,
+        bond_min_alpha_bar: float = 0.25,
     ) -> None:
         """Validate and store the task settings.
 
@@ -145,6 +148,8 @@ class BackboneDiffusionTask:
             center: Remove each protein's centre of mass from the coordinates and the noise,
                 over its present atoms only. Without it the model can spend capacity on global
                 translations, which carry no conformational information.
+            bond_loss_weight: Weight of the optional bond-length loss in angstroms.
+            bond_min_alpha_bar: Minimum signal level for the bond-length loss.
 
         Raises:
             ValueError: If the schedule is empty, its tensors disagree in length, or sigma_data
@@ -160,11 +165,17 @@ class BackboneDiffusionTask:
             raise ValueError("BackboneDiffusionTask expects a schedule with at least one timestep")
         if sigma_data <= 0:
             raise ValueError(f"BackboneDiffusionTask expects a positive sigma_data, got {sigma_data}")
+        if not math.isfinite(bond_loss_weight) or bond_loss_weight < 0:
+            raise ValueError("bond_loss_weight must be finite and non-negative")
+        if not 0 < bond_min_alpha_bar <= 1:
+            raise ValueError("bond_min_alpha_bar must be in (0, 1]")
 
         self.featurize = featurize
         self.schedule = schedule
         self.sigma_data = sigma_data
         self.center = center
+        self.bond_loss_weight = bond_loss_weight
+        self.bond_min_alpha_bar = bond_min_alpha_bar
 
     def sample_timesteps(
         self,
@@ -260,29 +271,33 @@ class BackboneDiffusionTask:
         return x_t * mask, eps
 
     def loss(self, model: Denoiser, batch: Any) -> torch.Tensor:
-        """Mean squared error between predicted and actual coordinate noise.
+        """Return the noise MSE plus the optional weighted bond-length loss."""
+        loss, _ = self.loss_with_metrics(model, batch)
+        return loss
 
-        Corrupts the batch at a freshly drawn timestep per protein, rebuilds the graph on the
-        noisy coordinates, and compares the model's predicted noise with the noise actually
-        added, over present atoms only.
-
-        Equation:
-            - t ~ Uniform{0, ..., T-1}, one per protein
-            - x_t, eps = corrupt(x0, batch_index, t, node_mask=mask)
-            - eps_hat = model(featurize(batch.with_pos(x_t)), t)
-            - loss = mean over present atoms of ||eps_hat - eps||^2
-
-        Everything stays in normalised units: the loss compares predicted noise with the noise
-        added, and neither is multiplied back by sigma_data. Rescaling here would only change the
-        gradient magnitude, which the learning rate already controls.
-        """
+    def loss_with_metrics(self, model: Denoiser, batch: Any) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Return the training objective and its unweighted components."""
         t = self.sample_timesteps(num_graphs=batch.num_structures, device=batch.pos.device)
         batch_index = batch.batch
         x = batch.pos
         node_mask = batch.node_mask
         x_t, eps = self.corrupt(x0=x, batch_index=batch_index, t=t, node_mask=node_mask)
         eps_hat = model(self.featurize(batch.with_pos(x_t)), t)
-        return coordinate_noise_mse(eps=eps, eps_hat=eps_hat, node_mask=node_mask)
+        noise_mse = coordinate_noise_mse(eps=eps, eps_hat=eps_hat, node_mask=node_mask)
+        if not self.bond_loss_weight:
+            return noise_mse, {}
+
+        bonds = batch.bond_index
+        if bonds is None:
+            raise ValueError("The auxiliary bond loss needs bond_index on the training batch")
+        dtype = torch.promote_types(x_t.dtype, torch.float32)
+        alpha_bar = self.schedule.alpha_bars.to(device=x_t.device, dtype=dtype)[t][batch_index]
+        bonds = bonds[:, alpha_bar[bonds[0]] >= self.bond_min_alpha_bar]
+        alpha_bar = alpha_bar.clamp_min(self.bond_min_alpha_bar).unsqueeze(-1)
+        x0_hat = (x_t.to(dtype) - (1 - alpha_bar).sqrt() * eps_hat.to(dtype)) / alpha_bar.sqrt()
+        bond_loss = backbone_bond_loss(x0_hat * self.sigma_data, x, bonds, node_mask)
+        loss = noise_mse + self.bond_loss_weight * bond_loss
+        return loss, {"train_noise_mse": noise_mse, "train_bond_loss": bond_loss}
 
     def evaluate(
         self,
@@ -303,8 +318,8 @@ class BackboneDiffusionTask:
         the Trainer selects on does not move between epochs for reasons unrelated to the model.
 
         Equation:
-            Same as the training loss, but with t and eps drawn from a generator seeded with
-            VALIDATION_SEED, and the per-batch losses split by whether t < T/2.
+            Noise MSE only, with t and eps drawn from a generator seeded with
+            VALIDATION_SEED and split by whether t < T/2.
 
         Raises:
             ValueError: If the loader is empty.

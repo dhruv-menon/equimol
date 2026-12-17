@@ -106,6 +106,33 @@ def make_loader(num_batches: int = 2) -> list[StructureBatch]:
     return [make_batch(seed) for seed in range(num_batches)]
 
 
+@pytest.mark.parametrize(("timesteps", "expected_bond_loss"), [([0, 1], 0.5), ([1, 1], 0.0)])
+def test_bond_loss_uses_angstroms_and_filters_high_noise_proteins(monkeypatch, timesteps, expected_bond_loss):
+    clean = torch.tensor([[0., 0., 0.], [2., 0., 0.]])
+    bonds = torch.tensor([[0, 1], [1, 0]])
+    structures = StructureBatch.from_structures([Structure(clean, torch.tensor([7, 6]), bond_index=bonds)] * 2)
+    task = BackboneDiffusionTask(
+        RecordingFeaturizer(), linear_beta_schedule(2, beta_start=0.5, beta_end=0.8),
+        sigma_data=2.0, bond_loss_weight=0.2,
+    )
+    monkeypatch.setattr(task, "sample_timesteps", lambda **kwargs: torch.tensor(timesteps))
+    corrupt = task.corrupt
+    monkeypatch.setattr(task, "corrupt", lambda **kwargs: corrupt(**kwargs, noise=torch.zeros_like(structures.pos)))
+    predicted = torch.zeros_like(structures.pos)
+    predicted[[1, 3], 0] = torch.tensor([0.5, 4.0])
+    predicted.requires_grad_()
+
+    loss, metrics = task.loss_with_metrics(lambda graph, timestep: predicted, structures)
+
+    noise_mse = (0.5**2 + 4.0**2) / 4
+    assert metrics["train_noise_mse"].item() == pytest.approx(noise_mse)
+    assert metrics["train_bond_loss"].item() == pytest.approx(expected_bond_loss)
+    assert loss.item() == pytest.approx(noise_mse + 0.2 * expected_bond_loss)
+    loss.backward()
+    assert predicted.grad[1, 0].item() == pytest.approx(0.65 if expected_bond_loss else 0.25)
+    assert predicted.grad[3, 0].item() == pytest.approx(2.0)
+
+
 # ----- the Task protocol -----
 
 

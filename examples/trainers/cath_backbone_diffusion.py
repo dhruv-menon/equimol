@@ -64,10 +64,12 @@ class EpochProgress:
         self.bar: tqdm | None = None
         self.total = 0.0
         self.steps = 0
+        self.loss_totals: dict[str, torch.Tensor] = {}
 
     def __iter__(self):
         self.epoch += 1
         self.total, self.steps = 0.0, 0
+        self.loss_totals.clear()
         self.bar = tqdm(self.loader, desc=f"epoch {self.epoch}/{self.epochs}", leave=False, unit="batch")
         return iter(self.bar)
 
@@ -78,10 +80,12 @@ class EpochProgress:
     def dataset(self):
         return self.loader.dataset
 
-    def report_loss(self, value: float) -> None:
+    def report_loss(self, value: float, metrics: dict[str, torch.Tensor] | None = None) -> None:
         """Show the epoch's running mean, which is steadier than the latest batch."""
         self.total += value
         self.steps += 1
+        for name, metric in (metrics or {}).items():
+            self.loss_totals[name] = self.loss_totals.get(name, 0) + metric.detach()
         if self.bar is not None:
             self.bar.set_postfix(loss=f"{self.total / self.steps:.4f}")
 
@@ -94,6 +98,10 @@ class ReportingTask:
         self.progress = progress
 
     def loss(self, model, batch):
+        if getattr(self.task, "bond_loss_weight", 0):
+            value, metrics = self.task.loss_with_metrics(model, batch)
+            self.progress.report_loss(value.detach().item(), metrics)
+            return value
         value = self.task.loss(model, batch)
         self.progress.report_loss(value.detach().item())
         return value
@@ -111,10 +119,13 @@ def metrics_appender(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
 
     def append(row: dict[str, float]) -> None:
-        fresh = not path.exists()
-        with path.open("a", newline="", encoding="utf-8") as handle:
+        with path.open("a+", newline="", encoding="utf-8") as handle:
+            handle.seek(0)
+            header = next(csv.reader(handle), None)
+            if header is not None and header != list(row):
+                raise ValueError(f"Metrics columns differ from {path}. Use a new checkpoint path for this run.")
             writer = csv.DictWriter(handle, fieldnames=list(row))
-            if fresh:
+            if header is None:
                 writer.writeheader()
             writer.writerow(row)
 
@@ -254,6 +265,9 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--grad-clip", type=float, help="max gradient norm; logs the pre-clip peak")
+    parser.add_argument("--bond-loss-weight", type=float, default=0.0, help="0 disables the auxiliary loss")
+    parser.add_argument("--bond-min-alpha-bar", type=float, default=0.25, help="minimum signal for bond supervision")
     parser.add_argument("--timesteps", type=int, default=1000)
     parser.add_argument("--schedule", choices=["cosine", "linear"], default="cosine")
     parser.add_argument("--cosine-s", type=float, default=0.008, help="cosine schedule offset")
@@ -282,6 +296,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
 
     args = parser.parse_args()
+    if args.grad_clip is not None and (not math.isfinite(args.grad_clip) or args.grad_clip <= 0):
+        parser.error("--grad-clip must be finite and positive")
+    if not math.isfinite(args.bond_loss_weight) or args.bond_loss_weight < 0:
+        parser.error("--bond-loss-weight must be finite and non-negative")
+    if not 0 < args.bond_min_alpha_bar <= 1:
+        parser.error("--bond-min-alpha-bar must be in (0, 1]")
 
     torch.manual_seed(args.seed)
     device = pick_device(args.device)
@@ -311,7 +331,12 @@ def main() -> None:
 
     pipeline = build_pipeline(args).to(device)
     model = build_denoiser(pipeline, args).to(device)
-    task = BackboneDiffusionTask(pipeline, build_schedule(args))
+    task = BackboneDiffusionTask(
+        pipeline,
+        build_schedule(args),
+        bond_loss_weight=args.bond_loss_weight,
+        bond_min_alpha_bar=args.bond_min_alpha_bar,
+    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
     print(f"{sum(p.numel() for p in model.parameters()):,} parameters")
@@ -322,6 +347,7 @@ def main() -> None:
 
     def report(row: dict[str, float]) -> None:
         """Trainer calls this once per validation, after the checkpoints are written."""
+        row = {**row, **{name: total.item() / progress.steps for name, total in progress.loss_totals.items()}}
         tqdm.write(" ".join(
             f"{key}={value:.5f}" if isinstance(value, float) else f"{key}={value}"
             for key, value in row.items()
@@ -336,6 +362,7 @@ def main() -> None:
             epochs=args.epochs,
             checkpoint_path=args.checkpoint_path,
             select_metric="denoise_mse",
+            grad_clip=args.grad_clip,
             ema_decay=args.ema_decay or None,
         ),
         device=device,
@@ -351,7 +378,7 @@ def main() -> None:
         "validation_metrics": {
             name: value if math.isfinite(value) else None
             for name, value in best_row.items()
-            if name not in ("epoch", "train_loss", "wall_time")
+            if name not in ("epoch", "wall_time") and not name.startswith("train_")
         },
         "wall_time_seconds": result.wall_time,
         "artifacts": {

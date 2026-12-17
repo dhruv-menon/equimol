@@ -11,12 +11,47 @@ from equimol.diffusion import (
     sample_backbone_coordinates,
     sample_coordinate_noise,
 )
+from equimol.diffusion.losses import backbone_bond_loss
 from equimol.diffusion.sampling import _ddim_update, _ddpm_update
 from equimol.graphs import GraphBatch
 from equimol.structure import Structure, StructureBatch
 from equimol.training import to_device
 
 pytestmark = pytest.mark.diffusion
+
+
+def test_backbone_bond_loss_is_invariant_to_rigid_motion():
+    clean = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
+    predicted = torch.tensor([[1.0, 2.0, 3.0], [1.0, 3.5, 3.0]])
+    bonds = torch.tensor([[0, 1], [1, 0]])
+
+    torch.testing.assert_close(backbone_bond_loss(predicted, clean, bonds), torch.tensor(0.0))
+
+
+def test_backbone_bond_loss_masks_missing_atoms_before_computing_lengths():
+    clean = torch.tensor([[0., 0., 0.], [1., 0., 0.], [float("nan"), 0., 0.]])
+    predicted = clean.clone()
+    predicted[1, 0] = 1.5
+    predicted.requires_grad_()
+    bonds = torch.tensor([[0, 1, 1, 2], [1, 0, 2, 1]])
+
+    loss = backbone_bond_loss(predicted, clean, bonds, torch.tensor([True, True, False]))
+    torch.testing.assert_close(loss, torch.tensor(0.125))
+    loss.backward()
+    expected_grad = torch.tensor([[-0.5, 0., 0.], [0.5, 0., 0.], [0., 0., 0.]])
+    torch.testing.assert_close(predicted.grad, expected_grad)
+
+
+@pytest.mark.parametrize("empty_topology", [True, False])
+def test_backbone_bond_loss_empty_selection_has_zero_gradient(empty_topology):
+    predicted = torch.full((2, 3), float("nan"), requires_grad=True)
+    bonds = torch.empty((2, 0), dtype=torch.long) if empty_topology else torch.tensor([[0, 1], [1, 0]])
+    mask = None if empty_topology else torch.tensor([True, False])
+
+    loss = backbone_bond_loss(predicted, torch.zeros_like(predicted), bonds, mask)
+    torch.testing.assert_close(loss, torch.tensor(0.0))
+    loss.backward()
+    torch.testing.assert_close(predicted.grad, torch.zeros_like(predicted))
 
 
 @pytest.mark.parametrize("timestep", [0, 1])

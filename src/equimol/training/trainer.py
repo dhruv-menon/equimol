@@ -179,7 +179,7 @@ class Trainer:
         # running total over resumed runs, without counting downtime between them.
         start = time.perf_counter() - previous_wall_time
         for epoch in range(start_epoch + 1, self.config.epochs + 1):
-            train_loss = self._train_epoch(train_loader)
+            train_metrics = self._train_epoch(train_loader)
             if self.scheduler is not None and not isinstance(self.scheduler, ReduceLROnPlateau):
                 self.scheduler.step()
 
@@ -194,7 +194,7 @@ class Trainer:
                 self.scheduler.step(value)
             wall_time = time.perf_counter() - start
 
-            history.append({"epoch": epoch, "train_loss": train_loss, **metrics, "wall_time": wall_time})
+            history.append({"epoch": epoch, **train_metrics, **metrics, "wall_time": wall_time})
             if value < best_metric:
                 best_metric = value
                 best_epoch = epoch
@@ -228,18 +228,22 @@ class Trainer:
 
     # ----- internals -----
 
-    def _train_epoch(self, loader: Any) -> float:
-        """Run one training epoch and return the mean batch loss."""
+    def _train_epoch(self, loader: Any) -> dict[str, float]:
+        """Run one training epoch and report loss and clipping diagnostics."""
         self.model.train()
         total_loss = 0.0
         num_batches = 0
+        peak_grad_norm = None
         for batch in loader:
             batch = to_device(batch, device=self.device)
             self.optimizer.zero_grad(set_to_none=True)
             loss = self.task.loss(self.model, batch)
             loss.backward()
             if self.config.grad_clip is not None:
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=self.config.grad_clip)
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), max_norm=self.config.grad_clip, error_if_nonfinite=True,
+                )
+                peak_grad_norm = grad_norm if peak_grad_norm is None else torch.maximum(peak_grad_norm, grad_norm)
             self.optimizer.step()
             if self.ema is not None:
                 self.ema.update_parameters(self.model)
@@ -248,7 +252,10 @@ class Trainer:
 
         if num_batches == 0:
             raise ValueError("train loader is empty; cannot train an epoch with no batches")
-        return total_loss / num_batches
+        metrics = {"train_loss": total_loss / num_batches}
+        if peak_grad_norm is not None:
+            metrics["train_grad_norm_max"] = peak_grad_norm.item()
+        return metrics
 
     def _validate(self, loader: Any) -> dict[str, float]:
         """Evaluate eval_model on `loader`.
