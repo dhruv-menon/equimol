@@ -31,6 +31,7 @@ SIZES = (6, 5)  # nodes per graph in the test batch
 # Small configs: these tests check the contract, not accuracy.
 CONFIGS: dict[str, dict] = {
     "egnn": {"hidden_dim": 16, "num_layers": 2, "message_dim": 16},
+    "painn": {"hidden_dim": 16, "num_layers": 2},
 }
 
 

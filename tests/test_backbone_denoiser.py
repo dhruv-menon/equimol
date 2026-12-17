@@ -18,6 +18,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from equimol.backbones import build
 from equimol.backbones.base import Backbone, BackboneOutput
 from equimol.backbones.egnn import EGNN
 from equimol.graphs.batch import GraphBatch
@@ -127,6 +128,25 @@ def test_it_returns_one_noise_vector_per_node():
     assert isinstance(eps_hat, torch.Tensor)
     assert eps_hat.shape == (NUM_NODES, 3)
     assert bool(torch.isfinite(eps_hat).all())
+
+
+def test_painn_vector_readout_is_equivariant_and_trainable():
+    from dataclasses import replace
+
+    backbone = build("painn", in_dim=FEATURE_DIM + TIME_DIM, hidden_dim=8, num_layers=2)
+    denoiser = BackboneDenoiser(backbone, time_dim=TIME_DIM)
+    graph = make_graph()
+    timesteps = torch.tensor([3, 11])
+    rotate = torch.tensor([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+    prediction = denoiser(graph, timesteps)
+    rotated = denoiser(replace(graph, x=graph.x @ rotate.mT + 2), timesteps)
+
+    assert prediction.shape == (NUM_NODES, 3)
+    assert prediction.abs().sum() > 0
+    torch.testing.assert_close(rotated, prediction @ rotate.mT)
+    prediction.square().sum().backward()
+    grad = denoiser.vector_readout.weight.grad
+    assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
 
 
 def test_the_prediction_is_the_displacement_not_the_new_position():

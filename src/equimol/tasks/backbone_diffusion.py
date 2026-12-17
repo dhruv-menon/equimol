@@ -57,7 +57,7 @@ class Denoiser(Protocol):
         - output: [4R, 3], the predicted noise, in the same normalised units the task corrupts in
 
     Predicted noise, not denoised coordinates: the task compares the output with the epsilon it
-    added. ``equimol.models.BackboneDenoiser`` adapts any position-updating Backbone to this.
+    added. ``equimol.models.BackboneDenoiser`` reads it from position updates or vector features.
     """
 
     def __call__(self, graph: GraphBatch, t: torch.Tensor) -> torch.Tensor: ...

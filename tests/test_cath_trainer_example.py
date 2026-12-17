@@ -248,8 +248,10 @@ def test_the_checkpoint_metadata_is_enough_to_rebuild_the_model(corpus, tmp_path
     model.load_state_dict(checkpoint["model"], strict=True)
 
 
-@pytest.mark.parametrize("sampler, legacy", [("ddim", False), ("ddpm", True)])
-def test_sampler_cli_writes_backbones_from_training_checkpoint(corpus, tmp_path, monkeypatch, sampler, legacy):
+@pytest.mark.parametrize("sampler, legacy, backbone", [
+    ("ddim", False, "egnn"), ("ddpm", True, "egnn"), ("ddim", False, "painn"),
+])
+def test_sampler_cli_writes_backbones_from_training_checkpoint(corpus, tmp_path, monkeypatch, sampler, legacy, backbone):
     splits_path = corpus / CHAIN_SET_SPLITS
     splits = json.loads(splits_path.read_text(encoding="utf-8"))
     splits["test"] = ["held_out"]
@@ -266,7 +268,7 @@ def test_sampler_cli_writes_backbones_from_training_checkpoint(corpus, tmp_path,
         monkeypatch.setattr(trainer, "build_pipeline", legacy_pipeline)
     schedule = "cosine" if legacy else "linear"
     feature_flags = [] if legacy else ["--bond-distance-features"]
-    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--schedule", schedule, *feature_flags))
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--schedule", schedule, "--backbone", backbone, *feature_flags))
     trainer.main()
     checkpoint_path = tmp_path / "ckpt.pt"
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
@@ -276,6 +278,7 @@ def test_sampler_cli_writes_backbones_from_training_checkpoint(corpus, tmp_path,
         torch.save(checkpoint, checkpoint_path)
     else:
         metadata = checkpoint["metadata"]
+        assert metadata["backbone"] == backbone
         assert metadata["pipeline"]["edge_featurizers"][-1] == {
             "name": "BackboneBondDistance", "params": {"angstroms_per_unit": metadata["sigma_data"]},
         }
