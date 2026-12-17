@@ -265,14 +265,21 @@ def test_sampler_cli_writes_backbones_from_training_checkpoint(corpus, tmp_path,
 
         monkeypatch.setattr(trainer, "build_pipeline", legacy_pipeline)
     schedule = "cosine" if legacy else "linear"
-    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--schedule", schedule))
+    feature_flags = [] if legacy else ["--bond-distance-features"]
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--schedule", schedule, *feature_flags))
     trainer.main()
     checkpoint_path = tmp_path / "ckpt.pt"
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     if legacy:
-        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         keys = ("sigma_data", "timesteps", "time_dim", "knn", "cutoff", "num_basis")
         checkpoint["metadata"] = {key: checkpoint["metadata"][key] for key in keys}
         torch.save(checkpoint, checkpoint_path)
+    else:
+        metadata = checkpoint["metadata"]
+        assert metadata["pipeline"]["edge_featurizers"][-1] == {
+            "name": "BackboneBondDistance", "params": {"angstroms_per_unit": metadata["sigma_data"]},
+        }
+        assert metadata["edge_dim"] == 12
 
     script = _SCRIPT.parents[1] / "samplers" / "cath_backbone_sample.py"
     out = tmp_path / "samples"

@@ -141,6 +141,9 @@ uv run python examples/trainers/cath_backbone_diffusion.py \
 
 The checkpoint records the coordinate scale and graph settings sampling has to reproduce.
 
+Add `--bond-distance-features` to append bond type and log distance relative to nominal bond
+length on covalent edges. Use a new checkpoint path for this feature ablation.
+
 To ablate bond-length supervision, add `--bond-loss-weight 0.05 --bond-min-alpha-bar 0.25`
 and use a new checkpoint path. `--grad-clip 1.0` enables clipping and logs the peak pre-clip
 gradient norm. The metrics CSV records both loss terms when bond supervision is enabled.

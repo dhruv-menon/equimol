@@ -18,6 +18,8 @@ concatenate their outputs directly.
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -88,6 +90,16 @@ class SequenceSeparation(EdgeFeaturizer):
         return torch.stack([scaled, (~same_chain).to(dtype)], dim=1)
 
 
+def _bonded_edges(structures: StructureBatch, edge_index: torch.Tensor) -> torch.Tensor:
+    bonds = structures.bond_index
+    if bonds is None or not bonds.numel():
+        return torch.zeros_like(edge_index[0], dtype=torch.bool)
+    num_nodes = structures.num_atoms
+    edge_src, edge_dst = edge_index.long()
+    bond_src, bond_dst = bonds.long()
+    return torch.isin(edge_src * num_nodes + edge_dst, bond_src * num_nodes + bond_dst)
+
+
 class BondedFlag(EdgeFeaturizer):
     """Flag edges found in the fixed topology."""
 
@@ -96,14 +108,50 @@ class BondedFlag(EdgeFeaturizer):
         return 1
 
     def forward(self, structures: StructureBatch, edge_index: torch.Tensor) -> torch.Tensor:
-        bonds = structures.bond_index
-        if bonds is None or not bonds.numel():
-            return structures.pos.new_zeros((edge_index.shape[1], 1))
-        num_nodes = structures.num_atoms
-        edge_keys = edge_index[0] * num_nodes + edge_index[1]
-        bond_src, bond_dst = bonds.long()
-        bonded = torch.isin(edge_keys, bond_src * num_nodes + bond_dst)
-        return bonded[:, None].to(structures.pos.dtype)
+        return _bonded_edges(structures, edge_index)[:, None].to(structures.pos.dtype)
+
+
+class BackboneBondDistance(EdgeFeaturizer):
+    """One-hot N–CA, CA–C, C–O, C–N and log distance relative to the nominal bond length.
+
+    Only known covalent bonds with present endpoints contribute. Distances use the
+    current coordinates. Nominal lengths are the Engh–Huber peptide reference values.
+    """
+
+    def __init__(self, angstroms_per_unit: float = 1.0) -> None:
+        super().__init__()
+        if not math.isfinite(angstroms_per_unit) or angstroms_per_unit <= 0:
+            raise ValueError("angstroms_per_unit must be finite and positive")
+        pairs = (("N", "CA"), ("CA", "C"), ("C", "O"), ("C", "N"))
+        codes = torch.tensor([sorted(ATOM_NAMES.index(atom) for atom in pair) for pair in pairs])
+        self.register_buffer("pair_keys", codes[:, 0] * len(ATOM_NAMES) + codes[:, 1], persistent=False)
+        self.register_buffer(
+            "reference_lengths", torch.tensor([1.458, 1.525, 1.231, 1.329]) / angstroms_per_unit,
+            persistent=False,
+        )
+
+    @property
+    def out_dim(self) -> int:
+        return self.pair_keys.numel() + 1
+
+    def forward(self, structures: StructureBatch, edge_index: torch.Tensor) -> torch.Tensor:
+        _require_protein(structures, "BackboneBondDistance")
+        src, dst = edge_index.long()
+        src_atom, dst_atom = structures.atom_name[src].long(), structures.atom_name[dst].long()
+        pair_keys = torch.minimum(src_atom, dst_atom) * len(ATOM_NAMES) + torch.maximum(src_atom, dst_atom)
+        bond_types = pair_keys[:, None] == self.pair_keys
+        keep = _bonded_edges(structures, edge_index) & bond_types.any(dim=-1)
+        if structures.node_mask is not None:
+            keep = keep & structures.node_mask[src] & structures.node_mask[dst]
+
+        pos = structures.pos
+        one_hot = bond_types[keep].to(pos.dtype)
+        reference = (one_hot * self.reference_lengths.to(pos.dtype)).sum(dim=-1)
+        distance = torch.linalg.vector_norm(pos[src[keep]] - pos[dst[keep]], dim=-1)
+        stretch = (distance / reference).clamp_min(torch.finfo(pos.dtype).eps).log()
+        out = pos.new_zeros((edge_index.shape[1], self.out_dim))
+        out[keep] = torch.cat((one_hot, stretch[:, None]), dim=-1)
+        return out
 
 
 class DistanceRBF(EdgeFeaturizer):
