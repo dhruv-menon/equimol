@@ -14,11 +14,19 @@
 
 from .base import EdgeFeaturizer, GraphBuilder, NodeFeaturizer
 from .builders import KNNBuilder, RadiusBuilder
-from .featurizers import BackboneAtomOneHot, BondedFlag, DistanceRBF, ResidueTypeOneHot, SequenceSeparation
+from .featurizers import (
+    BackboneAtomOneHot,
+    BackboneBondDistance,
+    BondedFlag,
+    DistanceRBF,
+    ResidueTypeOneHot,
+    SequenceSeparation,
+)
 from .pipeline import GraphPipeline
 
 __all__ = [
     "BackboneAtomOneHot",
+    "BackboneBondDistance",
     "BondedFlag",
     "DistanceRBF",
     "EdgeFeaturizer",

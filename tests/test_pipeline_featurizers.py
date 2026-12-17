@@ -9,10 +9,19 @@ Contract (from equimol.pipeline.base):
 
 import math
 
+import math
+
 import pytest
 import torch
 
-from equimol.pipeline import DistanceRBF, EdgeFeaturizer, NodeFeaturizer, ResidueTypeOneHot, SequenceSeparation
+from equimol.pipeline import (
+    BackboneBondDistance,
+    DistanceRBF,
+    EdgeFeaturizer,
+    NodeFeaturizer,
+    ResidueTypeOneHot,
+    SequenceSeparation,
+)
 from equimol.structure import ATOM_NAMES, RESIDUE_TYPES, Structure, StructureBatch
 
 pytestmark = pytest.mark.pipeline
@@ -47,6 +56,43 @@ def test_featurizer_bases_are_abstract():
         NodeFeaturizer()
     with pytest.raises(TypeError):
         EdgeFeaturizer()
+
+
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")),
+])
+def test_backbone_bond_distance_keeps_stretched_bonds_and_masks_missing_atoms(device):
+    n_ca, ca_c, c_n = 1.458, 1.525, 1.329
+    carbon = n_ca + ca_c
+    x = torch.tensor([0, n_ca, carbon, carbon, carbon + 4 * c_n, float("nan")]) / 2
+    pos = torch.stack((x, torch.zeros_like(x), torch.zeros_like(x)), dim=-1)
+    bonds = torch.tensor([[0, 1, 2, 2, 4], [1, 2, 3, 4, 5]])
+    structure = Structure(
+        pos=pos, z=torch.tensor([7, 6, 6, 8, 7, 6]),
+        atom_name=torch.tensor([ATOM_NAMES.index(name) for name in ("N", "CA", "C", "O", "N", "CA")]),
+        residue_index=torch.tensor([0, 0, 0, 0, 1, 1]), residue_type=torch.zeros(6, dtype=torch.long),
+        chain_id=torch.zeros(6, dtype=torch.long), node_mask=torch.tensor([True] * 5 + [False]),
+        bond_index=torch.cat((bonds, bonds.flip(0)), dim=1),
+    )
+    batch = StructureBatch.from_structures([structure]).to(device)
+    pos = batch.pos.requires_grad_()
+    edges = torch.cat((bonds, torch.tensor([[0], [2]])), dim=1).to(device)
+    feature = BackboneBondDistance(angstroms_per_unit=2.0).to(device)
+    out = feature(batch, edges)
+    expected = torch.zeros(6, 5)
+    expected[:4, :4] = torch.eye(4)
+    expected[2, -1] = math.log(torch.finfo(pos.dtype).eps)
+    expected[3, -1] = math.log(4)
+    torch.testing.assert_close(out.cpu(), expected)
+    torch.testing.assert_close(feature(batch, edges.flip(0)), out)
+    torch.testing.assert_close(feature(batch.with_pos(pos[:, [2, 0, 1]] + 3), edges), out)
+    torch.testing.assert_close(DistanceRBF(cutoff=1.25).to(device)(batch, edges[:, 3:4]).cpu(), torch.zeros(1, 16))
+
+    out.sum().backward()
+    assert torch.isfinite(pos.grad).all()
+    assert pos.grad[4].abs().sum() > 0
+    assert not pos.grad[5].any()
 
 
 # ----- ResidueTypeOneHot -------------------------------------------------------------

@@ -34,6 +34,7 @@ from equimol.io import write_backbone_pdb
 from equimol.models import BackboneDenoiser
 from equimol.pipeline import (
     BackboneAtomOneHot,
+    BackboneBondDistance,
     BondedFlag,
     DistanceRBF,
     GraphPipeline,
@@ -60,6 +61,7 @@ def pick_device(requested: str) -> torch.device:
 
 COMPONENTS = {
     "BackboneAtomOneHot": BackboneAtomOneHot,
+    "BackboneBondDistance": BackboneBondDistance,
     "BondedFlag": BondedFlag,
     "KNNBuilder": KNNBuilder,
     "RadiusBuilder": RadiusBuilder,

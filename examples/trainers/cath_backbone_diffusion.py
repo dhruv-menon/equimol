@@ -26,6 +26,7 @@ from equimol.diffusion.schedules import DiffusionSchedule
 from equimol.models import BackboneDenoiser
 from equimol.pipeline import (
     BackboneAtomOneHot,
+    BackboneBondDistance,
     BondedFlag,
     DistanceRBF,
     GraphPipeline,
@@ -35,6 +36,7 @@ from equimol.pipeline import (
 )
 from equimol.structure import StructureBatch
 from equimol.tasks import BackboneDiffusionTask
+from equimol.tasks.backbone_diffusion import SIGMA_DATA
 from equimol.training import Trainer, TrainerConfig
 from equimol.utils import banner
 
@@ -179,26 +181,32 @@ def pipeline_spec(args: argparse.Namespace) -> dict:
     for RadiusBuilder changes no feature width, so node_dim and edge_dim cannot reveal a
     mismatch; the names can.
     """
+    edge_featurizers = [
+        {"name": "DistanceRBF", "params": {"num_basis": args.num_basis, "cutoff": args.cutoff}},
+        {"name": "SequenceSeparation", "params": {}},
+        {"name": "BondedFlag", "params": {}},
+    ]
+    if getattr(args, "bond_distance_features", False):
+        edge_featurizers.append({"name": "BackboneBondDistance", "params": {"angstroms_per_unit": SIGMA_DATA}})
     return {
         "builder": {"name": "KNNBuilder", "params": {"k": args.knn, "include_bonds": True}},
         "node_featurizers": [
             {"name": "ResidueTypeOneHot", "params": {}},
             {"name": "BackboneAtomOneHot", "params": {}},
         ],
-        "edge_featurizers": [
-            {"name": "DistanceRBF", "params": {"num_basis": args.num_basis, "cutoff": args.cutoff}},
-            {"name": "SequenceSeparation", "params": {}},
-            {"name": "BondedFlag", "params": {}},
-        ],
+        "edge_featurizers": edge_featurizers,
     }
 
 
 def build_pipeline(args: argparse.Namespace) -> GraphPipeline:
     """Build the graph pipeline described by the graph arguments."""
+    edge_featurizers = [DistanceRBF(num_basis=args.num_basis, cutoff=args.cutoff), SequenceSeparation(), BondedFlag()]
+    if getattr(args, "bond_distance_features", False):
+        edge_featurizers.append(BackboneBondDistance(angstroms_per_unit=SIGMA_DATA))
     return GraphPipeline(
         builder=KNNBuilder(k=args.knn, include_bonds=True),
         node_featurizers=[ResidueTypeOneHot(), BackboneAtomOneHot()],
-        edge_featurizers=[DistanceRBF(num_basis=args.num_basis, cutoff=args.cutoff), SequenceSeparation(), BondedFlag()],
+        edge_featurizers=edge_featurizers,
     )
 
 
@@ -286,6 +294,7 @@ def main() -> None:
     parser.add_argument("--knn", type=int, default=16)
     parser.add_argument("--cutoff", type=float, default=1.25, help="RBF cutoff in normalized coordinate units")
     parser.add_argument("--num-basis", type=int, default=32)
+    parser.add_argument("--bond-distance-features", action="store_true", help="add bond type and log distance ratio")
 
     parser.add_argument("--min-residues", type=int, default=1)
     parser.add_argument("--max-residues", type=int, default=256,
