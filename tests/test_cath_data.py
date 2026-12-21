@@ -203,6 +203,20 @@ def test_parse_chain_adds_backbone_bonds_between_present_atoms():
     assert structure.is_protein
 
 
+def test_parse_chain_omits_peptide_bonds_across_chain_breaks():
+    record = _record()
+    record["coords"]["N"][1] = [12.0, 0.0, 0.0]
+    record["coords"]["N"][2] = [10.0, 1.0, 2.0]  # Exactly 4 Å from the preceding C.
+
+    structure = parse_chain(record)
+
+    forward = {(0, 1), (1, 2), (2, 3), (4, 5), (5, 6), (6, 7), (6, 8), (8, 9), (9, 10), (10, 11)}
+    assert set(map(tuple, structure.bond_index.T.tolist())) == forward | {
+        (dst, src) for src, dst in forward
+    }
+    assert structure.pos.shape == (12, 3)
+
+
 def test_parse_chain_rejects_a_coordinate_list_of_the_wrong_length():
     record = _record(seq="AGW")
     record["coords"]["O"] = record["coords"]["O"][:2]
