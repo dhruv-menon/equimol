@@ -344,6 +344,28 @@ def test_run_manifest_records_config_before_loading_data(corpus, tmp_path, monke
     assert run["results"] is None
 
 
+def test_cli_resumes_from_last_checkpoint(corpus, tmp_path, monkeypatch, capsys):
+    argv = _argv(corpus, tmp_path, "--backbone", "painn", "--grad-clip", "1.0", "--bond-loss-weight", "0.05")
+    monkeypatch.setattr("sys.argv", argv)
+    trainer.main()
+    capsys.readouterr()
+
+    last_path = tmp_path / "ckpt.last.pt"
+    first = torch.load(last_path, map_location="cpu", weights_only=True)
+    monkeypatch.setattr("sys.argv", [*argv, "--resume-from", str(last_path), "--epochs", "2"])
+    trainer.main()
+
+    resumed = torch.load(last_path, map_location="cpu", weights_only=True)
+    assert resumed["epoch"] == 2
+    assert resumed["history"][0] == first["history"][0]
+    assert max(state["step"].item() for state in resumed["optimizer"]["state"].values()) == 4
+    assert "epoch 2/2" in capsys.readouterr().err
+    with (tmp_path / "ckpt.metrics.csv").open(newline="", encoding="utf-8") as handle:
+        assert [row["epoch"] for row in csv.DictReader(handle)] == ["1", "2"]
+    run = json.loads((tmp_path / "ckpt.run.json").read_text(encoding="utf-8"))
+    assert run["config"]["resume_from"] == str(last_path)
+
+
 def test_the_recorded_graph_settings_are_the_ones_that_were_used(corpus, tmp_path, monkeypatch):
     """The metadata must follow the run, not the defaults: a stale key is worse than none."""
     monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--knn", "3", "--num-basis", "6",
