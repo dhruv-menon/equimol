@@ -50,7 +50,7 @@ def _chain(name: str, residues: int) -> dict:
     coords: dict[str, list] = {atom: [] for atom in ("N", "CA", "C", "O")}
     for r in range(residues):
         angle = r * 1.75
-        base = (2.3 * math.cos(angle), 2.3 * math.sin(angle), 1.5 * r)
+        base = (1.6 * math.cos(angle), 1.6 * math.sin(angle), 1.5 * r)
         for k, atom in enumerate(("N", "CA", "C", "O")):
             coords[atom].append([base[0] + 0.6 * k, base[1] + 0.3 * k, base[2] + 0.35 * k])
     coords["O"][1] = [float("nan")] * 3  # one unresolved atom, as the real corpus has

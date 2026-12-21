@@ -105,24 +105,10 @@ def download_chain_set(root: str | Path, *, overwrite: bool = False) -> Path:
 
 
 def parse_chain(record: Mapping[str, Any]) -> Structure:
-    """Turn one chain_set.jsonl record into an atom-major backbone Structure.
+    """Parse a CATH chain into N, CA, C, O rows per residue.
 
-    Shapes (R residues, so 4R atoms):
-        - pos: [4R, 3] float32; row 4r + s holds residue r's BACKBONE_ATOMS[s]
-        - node_mask: [4R] bool, False where the record had NaN
-        - z, atom_name, residue_index, residue_type, chain_id: [4R] long
-
-    An unresolved atom keeps its row, zeroed, so the atom-to-residue stride stays exactly four.
-    Zeroed rather than left as NaN: 0 * NaN is NaN, so a masked NaN still reaches the loss and
-    takes the whole batch with it. node_mask is set even for a complete chain, because
-    StructureBatch.from_structures refuses a batch where only some structures carry one.
-
-    A letter outside RESIDUE_LETTERS becomes UNK. Backbone bonds connect present atoms.
-
-    Raises:
-        ValueError: if the record has no "seq" or "coords", "coords" is missing one of
-            BACKBONE_ATOMS, the sequence is empty, or a coordinate list's length differs
-            from the sequence's.
+    Unresolved atoms keep zeroed rows and are masked out of bonds.
+    Peptide links spanning more than 4 Å are omitted.
     """
     for key in ("seq", "coords"):
         if key not in record:
@@ -144,14 +130,15 @@ def parse_chain(record: Mapping[str, Any]) -> Structure:
             )
         columns.append(torch.tensor(values, dtype=torch.float32))  # [R, 3]
 
-    # dim=1 interleaves the four atoms within each residue; dim=0 would put every nitrogen first.
-    pos = torch.stack(columns, dim=1).reshape(num_residues * len(BACKBONE_ATOMS), 3)  # [4R, 3]
-    node_mask = torch.isfinite(pos).all(dim=-1)  # [4R]
-    # torch.where, not pos * mask: 0 * NaN is NaN, which would reach the loss.
+    pos = torch.stack(columns, dim=1).reshape(num_residues * len(BACKBONE_ATOMS), 3)
+    node_mask = torch.isfinite(pos).all(dim=-1)
+    # Multiplying by the mask would leave NaNs in pos.
     pos = torch.where(node_mask.unsqueeze(-1), pos, pos.new_zeros(()))
     slots = torch.arange(pos.shape[0]).reshape(num_residues, len(BACKBONE_ATOMS))
-    src = torch.cat((slots[:, :-1].flatten(), slots[:-1, 2]))
-    dst = torch.cat((slots[:, 1:].flatten(), slots[1:, 0]))
+    peptide_src, peptide_dst = slots[:-1, 2], slots[1:, 0]
+    keep_peptide = torch.linalg.vector_norm(pos[peptide_src] - pos[peptide_dst], dim=-1) <= 4.0
+    src = torch.cat((slots[:, :-1].flatten(), peptide_src[keep_peptide]))
+    dst = torch.cat((slots[:, 1:].flatten(), peptide_dst[keep_peptide]))
     bonds = torch.stack((src, dst))[:, node_mask[src] & node_mask[dst]]
 
     def per_residue(values: list[int]) -> torch.Tensor:
