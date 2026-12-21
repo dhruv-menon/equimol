@@ -269,8 +269,9 @@ def main() -> None:
     parser.add_argument("--root", type=Path, required=True, help="directory holding the two chain-set files")
     parser.add_argument("--download", action="store_true", help="fetch them first if they are not there")
     parser.add_argument("--checkpoint-path", type=Path, default=Path("checkpoints/cath_denoiser.pt"))
+    parser.add_argument("--resume-from", type=Path, help="resume from a saved training checkpoint")
 
-    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--epochs", type=int, default=100, help="total epochs, including completed epochs")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, help="max gradient norm; logs the pre-clip peak")
@@ -312,6 +313,14 @@ def main() -> None:
     if not 0 < args.bond_min_alpha_bar <= 1:
         parser.error("--bond-min-alpha-bar must be in (0, 1]")
 
+    start_epoch = 0
+    if args.resume_from is not None:
+        if not args.resume_from.is_file():
+            parser.error(f"checkpoint not found at {args.resume_from}")
+        start_epoch = torch.load(args.resume_from, map_location="cpu", weights_only=True)["epoch"]
+        if args.epochs <= start_epoch:
+            parser.error(f"--epochs must exceed the checkpoint epoch ({start_epoch})")
+
     torch.manual_seed(args.seed)
     device = pick_device(args.device)
     run_path = args.checkpoint_path.with_suffix(".run.json")
@@ -320,6 +329,7 @@ def main() -> None:
         **vars(args),
         "root": str(args.root),
         "checkpoint_path": str(args.checkpoint_path),
+        "resume_from": str(args.resume_from) if args.resume_from is not None else None,
         "device": str(device),
     }
     run = {"config": run_config, "results": None}
@@ -351,6 +361,7 @@ def main() -> None:
     print(f"{sum(p.numel() for p in model.parameters()):,} parameters")
 
     progress = EpochProgress(loader, args.epochs)
+    progress.epoch = start_epoch
     metrics_path = args.checkpoint_path.with_suffix(".metrics.csv")
     append_metrics = metrics_appender(metrics_path)
 
@@ -379,7 +390,7 @@ def main() -> None:
         on_validation=report,
     )
 
-    result = trainer.fit(progress, val_loader)
+    result = trainer.fit(progress, val_loader, resume_from=args.resume_from)
 
     best_row = next((row for row in result.history if row["epoch"] == result.best_epoch), {})
     run["results"] = {
@@ -391,7 +402,7 @@ def main() -> None:
         },
         "wall_time_seconds": result.wall_time,
         "artifacts": {
-            "best_checkpoint": trainer.best.name if result.best_epoch else None,
+            "best_checkpoint": trainer.best.name if result.best_epoch and trainer.best.is_file() else None,
             "last_checkpoint": trainer.last.name,
             "metrics_csv": metrics_path.name,
         },
