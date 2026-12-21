@@ -218,6 +218,59 @@ def write_samples(
     return paths
 
 
+HELICAL_DIHEDRAL_RANGE = (30.0, 80.0)
+
+
+def report_handedness(coordinates: torch.Tensor, structures: StructureBatch) -> float:
+    """Fraction of helical-range CA dihedrals that are right-handed, or nan if none.
+
+    Shapes:
+        - coordinates: [4R, 3] in angstroms, atom-major with stride 4.
+
+    Contract:
+        - Measure the CA(i..i+3) dihedral over four consecutive residues of one
+          structure, all four CA atoms present, and keep those whose magnitude
+          falls in HELICAL_DIHEDRAL_RANGE, where the sign distinguishes a
+          right-handed helix from its mirror image. Return the positive fraction.
+        - Native backbones score ~0.93. A reflection-invariant model scores ~0.5:
+          every other measure here is blind to that, so report it beside them.
+    """
+    alpha_carbons = coordinates.reshape(-1, 4, 3)[:, 1]
+    mask = structures.node_mask
+    present = (
+        torch.ones(len(alpha_carbons), dtype=torch.bool)
+        if mask is None
+        else mask.reshape(-1, 4)[:, 1]
+    )
+    sample = structures.batch[1::4]
+
+    windows = torch.arange(len(alpha_carbons) - 3)
+    if not windows.numel():
+        return float("nan")
+    keep = present[windows]
+    for offset in range(1, 4):
+        keep = keep & present[windows + offset] & (sample[windows + offset] == sample[windows])
+    windows = windows[keep]
+    if not windows.numel():
+        return float("nan")
+
+    first = alpha_carbons[windows + 1] - alpha_carbons[windows]
+    second = alpha_carbons[windows + 2] - alpha_carbons[windows + 1]
+    third = alpha_carbons[windows + 3] - alpha_carbons[windows + 2]
+    left = torch.cross(first, second, dim=-1)
+    right = torch.cross(second, third, dim=-1)
+    unit_second = second / second.norm(dim=-1, keepdim=True).clamp_min(torch.finfo(second.dtype).eps)
+    angles = torch.rad2deg(
+        torch.atan2((torch.cross(left, right, dim=-1) * unit_second).sum(-1), (left * right).sum(-1))
+    )
+
+    low, high = HELICAL_DIHEDRAL_RANGE
+    helical = angles[(angles.abs() > low) & (angles.abs() < high)]
+    if not helical.numel():
+        return float("nan")
+    return (helical > 0).to(torch.float32).mean().item()
+
+
 def report_geometry(coordinates: torch.Tensor, structures: StructureBatch) -> dict[str, float]:
     residues = coordinates.reshape(-1, 4, 3)
     mask = structures.node_mask
@@ -296,6 +349,8 @@ def main() -> None:
     print(f"{chain}: wrote {len(paths)} PDBs to {args.out} ({args.sampler.upper()}, {steps} steps)")
     geometry = report_geometry(coordinates, structures)
     print("Mean distances (Å): " + ", ".join(f"{name} {value:.2f}" for name, value in geometry.items()))
+    handedness = report_handedness(coordinates, structures)
+    print(f"Right-handed CA dihedrals: {handedness:.1%} (native ~93%, reflection-invariant ~50%)")
 
 
 if __name__ == "__main__":
