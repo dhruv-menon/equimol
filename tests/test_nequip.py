@@ -38,6 +38,22 @@ def test_nequip_interaction_pools_by_destination_and_normalizes_by_indegree():
     torch.testing.assert_close(output, expected)
 
 
+def test_nequip_radial_gain_only_scales_initial_parameters():
+    config = dict(in_dim=5, edge_dim=3, hidden_dim=8, num_layers=2)
+    torch.manual_seed(7)
+    baseline = NequIP(**config)
+    torch.manual_seed(7)
+    amplified = NequIP(**config, radial_init_gain=3.0)
+    radial_input = torch.randn(4, 4)
+
+    for original, scaled in zip(baseline.layers, amplified.layers):
+        torch.testing.assert_close(scaled.radial(radial_input), 3 * original.radial(radial_input))
+
+    amplified.load_state_dict(baseline.state_dict())
+    for original, scaled in zip(baseline.layers, amplified.layers):
+        torch.testing.assert_close(scaled.radial(radial_input), original.radial(radial_input))
+
+
 @pytest.mark.parametrize("max_l, target, vector_dim", [
     (3, "1x1o + 1x3o + 3x0e + 2x1o", 3),
     (0, "3x0e", 0),

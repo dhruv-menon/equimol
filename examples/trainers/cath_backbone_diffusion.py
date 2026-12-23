@@ -216,12 +216,16 @@ def build_denoiser(pipeline: GraphPipeline, args: argparse.Namespace) -> Backbon
     The backbone reads ``pipeline.node_dim + args.time_dim`` node features, since
     BackboneDenoiser concatenates the timestep embedding onto h.
     """
+    backbone_options = {}
+    if args.backbone == "nequip-e3":
+        backbone_options["radial_init_gain"] = getattr(args, "radial_init_gain", 1.0)
     backbone = build_backbone(
         args.backbone,
         in_dim=pipeline.node_dim + args.time_dim,
         edge_dim=pipeline.edge_dim,
         hidden_dim=args.hidden_dim,
         num_layers=args.num_layers,
+        **backbone_options,
     )
     return BackboneDenoiser(backbone, time_dim=args.time_dim)
 
@@ -258,6 +262,7 @@ def checkpoint_metadata(
         "backbone": args.backbone,
         "hidden_dim": args.hidden_dim,
         "num_layers": args.num_layers,
+        "radial_init_gain": args.radial_init_gain,
         "node_dim": pipeline.node_dim,
         "edge_dim": pipeline.edge_dim,
         "pipeline": pipeline_spec(args),
@@ -291,6 +296,7 @@ def main() -> None:
                         help="which registered backbone to train")
     parser.add_argument("--hidden-dim", type=int, default=128)
     parser.add_argument("--num-layers", type=int, default=6)
+    parser.add_argument("--radial-init-gain", type=float, help="NequIP radial output gain at initialization (default 1)")
     parser.add_argument("--time-dim", type=int, default=32)
     parser.add_argument("--knn", type=int, default=16)
     parser.add_argument("--cutoff", type=float, default=1.25, help="RBF cutoff in normalized coordinate units")
@@ -312,14 +318,27 @@ def main() -> None:
         parser.error("--bond-loss-weight must be finite and non-negative")
     if not 0 < args.bond_min_alpha_bar <= 1:
         parser.error("--bond-min-alpha-bar must be in (0, 1]")
+    if args.radial_init_gain is not None:
+        if args.backbone != "nequip-e3":
+            parser.error("--radial-init-gain requires --backbone nequip-e3")
+        if not math.isfinite(args.radial_init_gain) or args.radial_init_gain <= 0:
+            parser.error("--radial-init-gain must be finite and positive")
 
     start_epoch = 0
+    saved_gain = 1.0
     if args.resume_from is not None:
         if not args.resume_from.is_file():
             parser.error(f"checkpoint not found at {args.resume_from}")
-        start_epoch = torch.load(args.resume_from, map_location="cpu", weights_only=True)["epoch"]
+        checkpoint = torch.load(args.resume_from, map_location="cpu", weights_only=True)
+        start_epoch = checkpoint["epoch"]
+        saved_gain = checkpoint.get("metadata", {}).get("radial_init_gain", 1.0)
+        del checkpoint
         if args.epochs <= start_epoch:
             parser.error(f"--epochs must exceed the checkpoint epoch ({start_epoch})")
+        if args.radial_init_gain is not None and args.radial_init_gain != saved_gain:
+            parser.error("--radial-init-gain can only be changed for a fresh run")
+    if args.radial_init_gain is None:
+        args.radial_init_gain = saved_gain
 
     torch.manual_seed(args.seed)
     device = pick_device(args.device)

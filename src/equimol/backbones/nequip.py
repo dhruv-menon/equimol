@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 from e3nn import o3
 from e3nn.nn import Gate
@@ -173,8 +175,11 @@ class NequIPInteraction(nn.Module):
         irreps_target: o3.Irreps,
         radial_dim: int,
         radial_hidden_dim: int,
+        radial_init_gain: float = 1.0,
     ) -> None:
         super().__init__()
+        if not math.isfinite(radial_init_gain) or radial_init_gain <= 0:
+            raise ValueError("radial_init_gain must be finite and positive")
 
         irreps_scalar = o3.Irreps([(mul, ir) for mul, ir in irreps_target if ir.l == 0])
         irreps_gated = o3.Irreps([(mul, ir) for mul, ir in irreps_target if ir.l > 0])
@@ -191,12 +196,16 @@ class NequIPInteraction(nn.Module):
 
         self.input_mix = o3.Linear(irreps_in, irreps_in)
         self.tp = _channelwise_tensor_product(irreps_in, irreps_edge, self.gate.irreps_in)
-        # Radial MLP
         self.radial = nn.Sequential(
             nn.Linear(radial_dim, radial_hidden_dim),
             nn.SiLU(),
             nn.Linear(radial_hidden_dim, self.tp.weight_numel),
         )
+        radial_output = self.radial[-1]
+        with torch.no_grad():
+            radial_output.weight.mul_(radial_init_gain)
+            radial_output.bias.mul_(radial_init_gain)
+            
         self.message_mix = o3.Linear(self.tp.irreps_out, self.gate.irreps_in)
         self.self_connection = o3.Linear(irreps_in, self.gate.irreps_in)
 
@@ -244,6 +253,7 @@ class NequIP(Backbone):
         radial_hidden_dim: int = 64,
         max_l: int = 2,
         irreps_target: str | None = None,
+        radial_init_gain: float = 1.0,
     ) -> None:
         super().__init__()
         if hidden_dim < 1 or num_layers < 1:
@@ -266,6 +276,7 @@ class NequIP(Backbone):
         for _ in range(num_layers):
             layer = NequIPInteraction(
                 irreps, self.irreps_edge, target, edge_dim + 1, radial_hidden_dim,
+                radial_init_gain=radial_init_gain,
             )
             self.layers.append(layer)
             irreps = layer.gate.irreps_out

@@ -269,6 +269,8 @@ def test_sampler_cli_writes_backbones_from_training_checkpoint(corpus, tmp_path,
         monkeypatch.setattr(trainer, "build_pipeline", legacy_pipeline)
     schedule = "cosine" if legacy else "linear"
     feature_flags = [] if legacy else ["--bond-distance-features"]
+    if backbone == "nequip-e3":
+        feature_flags += ["--radial-init-gain", "3.0"]
     monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--schedule", schedule, "--backbone", backbone, *feature_flags))
     trainer.main()
     checkpoint_path = tmp_path / "ckpt.pt"
@@ -280,6 +282,7 @@ def test_sampler_cli_writes_backbones_from_training_checkpoint(corpus, tmp_path,
     else:
         metadata = checkpoint["metadata"]
         assert metadata["backbone"] == backbone
+        assert metadata["radial_init_gain"] == (3.0 if backbone == "nequip-e3" else 1.0)
         assert metadata["pipeline"]["edge_featurizers"][-1] == {
             "name": "BackboneBondDistance", "params": {"angstroms_per_unit": metadata["sigma_data"]},
         }
@@ -345,9 +348,11 @@ def test_run_manifest_records_config_before_loading_data(corpus, tmp_path, monke
     assert run["results"] is None
 
 
-def test_cli_resumes_from_last_checkpoint(corpus, tmp_path, monkeypatch, capsys):
-    argv = _argv(corpus, tmp_path, "--backbone", "painn", "--grad-clip", "1.0", "--bond-loss-weight", "0.05")
-    monkeypatch.setattr("sys.argv", argv)
+@pytest.mark.parametrize("backbone, gain", [("painn", 1.0), ("nequip-e3", 3.0)])
+def test_cli_resumes_from_last_checkpoint(corpus, tmp_path, monkeypatch, capsys, backbone, gain):
+    argv = _argv(corpus, tmp_path, "--backbone", backbone, "--grad-clip", "1.0", "--bond-loss-weight", "0.05")
+    gain_args = ["--radial-init-gain", str(gain)] if backbone == "nequip-e3" else []
+    monkeypatch.setattr("sys.argv", [*argv, *gain_args])
     trainer.main()
     capsys.readouterr()
 
@@ -365,6 +370,7 @@ def test_cli_resumes_from_last_checkpoint(corpus, tmp_path, monkeypatch, capsys)
         assert [row["epoch"] for row in csv.DictReader(handle)] == ["1", "2"]
     run = json.loads((tmp_path / "ckpt.run.json").read_text(encoding="utf-8"))
     assert run["config"]["resume_from"] == str(last_path)
+    assert run["config"]["radial_init_gain"] == resumed["metadata"]["radial_init_gain"] == gain
 
 
 def test_the_recorded_graph_settings_are_the_ones_that_were_used(corpus, tmp_path, monkeypatch):
