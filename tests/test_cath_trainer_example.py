@@ -250,6 +250,7 @@ def test_the_checkpoint_metadata_is_enough_to_rebuild_the_model(corpus, tmp_path
 
 @pytest.mark.parametrize("sampler, legacy, backbone", [
     ("ddim", False, "egnn"), ("ddpm", True, "egnn"), ("ddim", False, "painn"),
+    ("ddim", False, "nequip-e3"),
 ])
 def test_sampler_cli_writes_backbones_from_training_checkpoint(corpus, tmp_path, monkeypatch, sampler, legacy, backbone):
     splits_path = corpus / CHAIN_SET_SPLITS
