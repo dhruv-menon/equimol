@@ -1,0 +1,16 @@
+{
+  "root": "data/cath4.2",
+  "backbone": "nequip-e3",
+  "checkpoint_path": "checkpoints/cath_denoiser/nequip_e3_v128_accum2/nequip_e3_v128_accum2.pt",
+  "epochs": 100,
+  "batch_size": 4,
+  "accumulation_steps": 2,
+  "lr": 0.0001,
+  "grad_clip": 1.0,
+  "bond_loss_weight": 0.05,
+  "bond_distance_features": true,
+  "hidden_dim": 128,
+  "irreps_target": "128x0e + 128x1o + 16x2e",
+  "radial_init_gain": 3.0,
+  "seed": 0
+}

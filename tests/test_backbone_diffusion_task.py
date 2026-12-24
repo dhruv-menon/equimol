@@ -133,6 +133,39 @@ def test_bond_loss_uses_angstroms_and_filters_high_noise_proteins(monkeypatch, t
     assert predicted.grad[3, 0].item() == pytest.approx(2.0)
 
 
+def test_accumulated_diffusion_loss_matches_atom_and_bond_weighting(monkeypatch):
+    structures = []
+    for n in (2, 5, 4):
+        src, dst = torch.arange(n - 1), torch.arange(1, n)
+        bonds = torch.stack((torch.cat((src, dst)), torch.cat((dst, src))))
+        structures.append(Structure(
+            pos=torch.arange(n, dtype=torch.float32)[:, None] * torch.tensor([[2.0, 0.0, 0.0]]),
+            z=torch.full((n,), 6), bond_index=bonds, node_mask=torch.arange(n) < min(n, 3),
+        ))
+    task = BackboneDiffusionTask(
+        RecordingFeaturizer(), linear_beta_schedule(2, beta_start=0.5, beta_end=0.8),
+        sigma_data=2.0, bond_loss_weight=0.2,
+    )
+    corrupt = task.corrupt
+    monkeypatch.setattr(task, "corrupt", lambda **kw: corrupt(**kw, noise=torch.zeros_like(kw["x0"])))
+    t = torch.tensor([0, 1, 0])
+    draws = iter(t.split(1))
+    monkeypatch.setattr(task, "sample_timesteps", lambda **kwargs: next(draws))
+    model = NoisePredictor()
+    full_loss, _ = task.loss_with_metrics(model, StructureBatch.from_structures(structures), t=t)
+    full_grad = torch.autograd.grad(full_loss, tuple(model.parameters()))
+
+    batches = [StructureBatch.from_structures([structure]) for structure in structures]
+    total = 0.0
+    for loss, _ in task.accumulated_losses(model, batches, torch.device("cpu")):
+        total += loss.item()
+        loss.backward()
+
+    assert total == pytest.approx(full_loss.item())
+    for parameter, grad in zip(model.parameters(), full_grad):
+        torch.testing.assert_close(parameter.grad, grad)
+
+
 # ----- the Task protocol -----
 
 

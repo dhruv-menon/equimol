@@ -182,6 +182,7 @@ def test_to_device_uses_dot_to_for_pyg_batches():
         {"ema_decay": 0.0},
         {"ema_decay": 1.0},
         {"grad_clip": 0.0},
+        {"accumulation_steps": 0},
     ],
 )
 def test_trainer_config_rejects_invalid_values(tmp_path, bad):
@@ -348,6 +349,22 @@ def test_grad_clip_bounds_the_update_norm(tmp_path):
     step = torch.cat([(p.detach() - s).flatten() for p, s in zip(model.parameters(), start)])
     assert step.norm() <= 1e-3 * (1 + 1e-4)
     assert step.norm() > 0.5e-3  # clipped to the bound, not to zero
+
+
+def test_accumulation_matches_large_batches_with_a_partial_window(tmp_path):
+    baseline = _trainer(tmp_path / "baseline", epochs=1, grad_clip=0.1, ema_decay=0.9)
+    accumulated = _trainer(tmp_path / "accumulated", epochs=1, grad_clip=0.1, ema_decay=0.9, accumulation_steps=2)
+    val_loader = _toy_loader()
+    expected = baseline.fit(_toy_loader(num_items=10, batch_size=4), val_loader)
+    actual = accumulated.fit(iter(_toy_loader(num_items=10, batch_size=2)), val_loader)
+
+    for original, microbatched in zip(baseline.model.parameters(), accumulated.model.parameters()):
+        torch.testing.assert_close(original, microbatched)
+    for original, microbatched in zip(baseline.eval_model.parameters(), accumulated.eval_model.parameters()):
+        torch.testing.assert_close(original, microbatched)
+    assert accumulated.ema.n_averaged.item() == 3
+    for name in ("train_loss", "train_grad_norm_max"):
+        assert actual.history[0][name] == pytest.approx(expected.history[0][name])
 
 
 # ----- schedulers -----

@@ -24,6 +24,10 @@ class Task(Protocol):
 
     Any object with these two methods is a Task (structural typing), so new
     tasks plug in without subclassing anything in equimol.
+
+    Tasks can optionally provide ``accumulated_losses(model, batches, device)``
+    to yield one (scaled loss, metrics) pair per microbatch with task-specific
+    normalization. The trainer backpropagates each loss before requesting the next.
     """
 
     def loss(self, model: nn.Module, batch: Any) -> torch.Tensor:

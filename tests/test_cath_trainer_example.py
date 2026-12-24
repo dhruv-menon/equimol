@@ -353,12 +353,39 @@ def test_run_manifest_records_config_before_loading_data(corpus, tmp_path, monke
     assert run["results"] is None
 
 
+def test_json_config_and_cli_overrides_train_with_accumulation(corpus, tmp_path, monkeypatch):
+    config = tmp_path / "training.json"
+    config.write_text(json.dumps({
+        "root": str(corpus), "checkpoint_path": str(tmp_path / "ckpt.pt"), "device": "cpu",
+        "epochs": 2, "batch_size": 1, "accumulation_steps": 2, "hidden_dim": 16, "num_layers": 1,
+        "timesteps": 20, "bond_loss_weight": 0.05, "bond_distance_features": True,
+    }), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", [
+        "cath_backbone_diffusion.py", "--config", str(config), "--epochs", "1",
+        "--accumulation-steps", "3", "--no-bond-distance-features",
+    ])
+    trainer.main()
+
+    run = json.loads((tmp_path / "ckpt.run.json").read_text(encoding="utf-8"))["config"]
+    assert run["epochs"] == 1 and run["batch_size"] == 1 and run["accumulation_steps"] == 3
+    assert run["config"] == str(config) and not run["bond_distance_features"]
+    checkpoint = torch.load(tmp_path / "ckpt.last.pt", map_location="cpu", weights_only=True)
+    assert checkpoint["config"]["accumulation_steps"] == 3
+    assert max(state["step"].item() for state in checkpoint["optimizer"]["state"].values()) == 2
+    with (tmp_path / "ckpt.metrics.csv").open(newline="", encoding="utf-8") as handle:
+        row = next(csv.DictReader(handle))
+    assert float(row["train_loss"]) == pytest.approx(
+        float(row["train_noise_mse"]) + 0.05 * float(row["train_bond_loss"]),
+    )
+
+
 @pytest.mark.parametrize("backbone, gain", [("painn", 1.0), ("nequip-e3", 3.0)])
 def test_cli_resumes_from_last_checkpoint(corpus, tmp_path, monkeypatch, capsys, backbone, gain):
     argv = _argv(corpus, tmp_path, "--backbone", backbone, "--grad-clip", "1.0", "--bond-loss-weight", "0.05")
     target = "16x0e+16x1o+2x2e" if backbone == "nequip-e3" else None
+    accumulation_steps = 2 if target is not None else 1
     nequip_args = ["--radial-init-gain", str(gain), "--irreps-target", target] if target is not None else []
-    monkeypatch.setattr("sys.argv", [*argv, *nequip_args])
+    monkeypatch.setattr("sys.argv", [*argv, *nequip_args, "--accumulation-steps", str(accumulation_steps)])
     trainer.main()
     capsys.readouterr()
 
@@ -370,7 +397,7 @@ def test_cli_resumes_from_last_checkpoint(corpus, tmp_path, monkeypatch, capsys,
     resumed = torch.load(last_path, map_location="cpu", weights_only=True)
     assert resumed["epoch"] == 2
     assert resumed["history"][0] == first["history"][0]
-    assert max(state["step"].item() for state in resumed["optimizer"]["state"].values()) == 4
+    assert max(state["step"].item() for state in resumed["optimizer"]["state"].values()) == 4 // accumulation_steps
     assert "epoch 2/2" in capsys.readouterr().err
     with (tmp_path / "ckpt.metrics.csv").open(newline="", encoding="utf-8") as handle:
         assert [row["epoch"] for row in csv.DictReader(handle)] == ["1", "2"]
@@ -378,6 +405,7 @@ def test_cli_resumes_from_last_checkpoint(corpus, tmp_path, monkeypatch, capsys,
     assert run["config"]["resume_from"] == str(last_path)
     assert run["config"]["radial_init_gain"] == resumed["metadata"]["radial_init_gain"] == gain
     assert run["config"]["irreps_target"] == resumed["metadata"]["irreps_target"] == target
+    assert run["config"]["accumulation_steps"] == resumed["config"]["accumulation_steps"] == accumulation_steps
 
 
 def test_the_recorded_graph_settings_are_the_ones_that_were_used(corpus, tmp_path, monkeypatch):

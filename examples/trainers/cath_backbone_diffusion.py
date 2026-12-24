@@ -12,6 +12,7 @@ import argparse
 import csv
 import json
 import math
+import sys
 from pathlib import Path
 
 import torch
@@ -111,6 +112,16 @@ class ReportingTask:
 
     def evaluate(self, model, loader, device):
         return self.task.evaluate(model, loader=loader, device=device)
+
+    def accumulated_losses(self, model, batches, device):
+        total = 0.0
+        metrics = {}
+        for loss, components in self.task.accumulated_losses(model, batches, device):
+            total += loss.detach()
+            for name, value in components.items():
+                metrics[name] = metrics.get(name, 0) + value.detach()
+            yield loss, components
+        self.progress.report_loss(total.item(), metrics)
 
 
 def metrics_appender(path: Path):
@@ -272,15 +283,41 @@ def checkpoint_metadata(
     }
 
 
+def config_arguments(path: Path, parser: argparse.ArgumentParser) -> list[str]:
+    """Convert a flat JSON config to CLI defaults so both use argparse validation."""
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        parser.error(f"could not read {path}: {exc}")
+    if not isinstance(config, dict):
+        parser.error(f"{path} must contain a JSON object")
+
+    arguments = []
+    for key, value in config.items():
+        name = key.replace("_", "-")
+        if name == "config" or not isinstance(value, (str, int, float, bool)):
+            parser.error(f"invalid config entry {key!r} in {path}")
+        if isinstance(value, bool):
+            arguments.append(f"--{name}" if value else f"--no-{name}")
+        else:
+            arguments.append(f"--{name}={value}")
+    return arguments
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    config_parser = argparse.ArgumentParser(add_help=False)
+    config_parser.add_argument("--config", type=Path, help="JSON training settings; CLI flags override them")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, parents=[config_parser],
+    )
     parser.add_argument("--root", type=Path, required=True, help="directory holding the two chain-set files")
-    parser.add_argument("--download", action="store_true", help="fetch them first if they are not there")
+    parser.add_argument("--download", action=argparse.BooleanOptionalAction, help="fetch them first if they are not there")
     parser.add_argument("--checkpoint-path", type=Path, default=Path("checkpoints/cath_denoiser.pt"))
     parser.add_argument("--resume-from", type=Path, help="resume from a saved training checkpoint")
 
     parser.add_argument("--epochs", type=int, default=100, help="total epochs, including completed epochs")
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--accumulation-steps", type=int, help="microbatches per optimizer update (default 1)")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, help="max gradient norm; logs the pre-clip peak")
     parser.add_argument("--bond-loss-weight", type=float, default=0.0, help="0 disables the auxiliary loss")
@@ -305,7 +342,8 @@ def main() -> None:
     parser.add_argument("--knn", type=int, default=16)
     parser.add_argument("--cutoff", type=float, default=1.25, help="RBF cutoff in normalized coordinate units")
     parser.add_argument("--num-basis", type=int, default=32)
-    parser.add_argument("--bond-distance-features", action="store_true", help="add bond type and log distance ratio")
+    parser.add_argument("--bond-distance-features", action=argparse.BooleanOptionalAction,
+                        help="add bond type and log distance ratio")
 
     parser.add_argument("--min-residues", type=int, default=1)
     parser.add_argument("--max-residues", type=int, default=256,
@@ -315,7 +353,12 @@ def main() -> None:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=0)
 
-    args = parser.parse_args()
+    cli = sys.argv[1:]
+    config_path = config_parser.parse_known_args(cli)[0].config
+    defaults = config_arguments(config_path, parser) if config_path is not None else []
+    args = parser.parse_args([*defaults, *cli])
+    if args.accumulation_steps is not None and args.accumulation_steps < 1:
+        parser.error("--accumulation-steps must be positive")
     if args.grad_clip is not None and (not math.isfinite(args.grad_clip) or args.grad_clip <= 0):
         parser.error("--grad-clip must be finite and positive")
     if not math.isfinite(args.bond_loss_weight) or args.bond_loss_weight < 0:
@@ -336,6 +379,7 @@ def main() -> None:
 
     start_epoch = 0
     saved_gain = 1.0
+    saved_accumulation_steps = 1
     if args.resume_from is not None:
         if not args.resume_from.is_file():
             parser.error(f"checkpoint not found at {args.resume_from}")
@@ -344,6 +388,7 @@ def main() -> None:
         metadata = checkpoint.get("metadata", {})
         saved_gain = metadata.get("radial_init_gain", 1.0)
         saved_irreps = metadata.get("irreps_target")
+        saved_accumulation_steps = checkpoint.get("config", {}).get("accumulation_steps", 1)
         del checkpoint
         if args.epochs <= start_epoch:
             parser.error(f"--epochs must exceed the checkpoint epoch ({start_epoch})")
@@ -354,6 +399,8 @@ def main() -> None:
         args.irreps_target = saved_irreps
     if args.radial_init_gain is None:
         args.radial_init_gain = saved_gain
+    if args.accumulation_steps is None:
+        args.accumulation_steps = saved_accumulation_steps
 
     torch.manual_seed(args.seed)
     device = pick_device(args.device)
@@ -361,6 +408,7 @@ def main() -> None:
     run_path.parent.mkdir(parents=True, exist_ok=True)
     run_config = {
         **vars(args),
+        "config": str(config_path) if config_path is not None else None,
         "root": str(args.root),
         "checkpoint_path": str(args.checkpoint_path),
         "resume_from": str(args.resume_from) if args.resume_from is not None else None,
@@ -418,6 +466,7 @@ def main() -> None:
             select_metric="denoise_mse",
             grad_clip=args.grad_clip,
             ema_decay=args.ema_decay or None,
+            accumulation_steps=args.accumulation_steps,
         ),
         device=device,
         metadata=checkpoint_metadata(args, task, pipeline),

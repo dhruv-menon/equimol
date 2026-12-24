@@ -13,13 +13,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, Protocol, runtime_checkable
 
 import torch
 
 from equimol.diffusion.corruption import q_sample_coordinates
-from equimol.diffusion.losses import backbone_bond_loss, coordinate_noise_mse
+from equimol.diffusion.losses import _backbone_bond_mask, backbone_bond_loss, coordinate_noise_mse
 from equimol.diffusion.schedules import DiffusionSchedule
 from equimol.graphs.batch import GraphBatch
 from equimol.training import to_device
@@ -275,9 +275,20 @@ class BackboneDiffusionTask:
         loss, _ = self.loss_with_metrics(model, batch)
         return loss
 
-    def loss_with_metrics(self, model: Denoiser, batch: Any) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    def _bond_supervision(self, batch: Any, t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        bonds = batch.bond_index
+        if bonds is None:
+            raise ValueError("The auxiliary bond loss needs bond_index on the training batch")
+        dtype = torch.promote_types(batch.pos.dtype, torch.float32)
+        alpha_bar = self.schedule.alpha_bars.to(device=batch.pos.device, dtype=dtype)[t][batch.batch]
+        return alpha_bar, bonds[:, alpha_bar[bonds[0]] >= self.bond_min_alpha_bar]
+
+    def loss_with_metrics(
+        self, model: Denoiser, batch: Any, *, t: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Return the training objective and its unweighted components."""
-        t = self.sample_timesteps(num_graphs=batch.num_structures, device=batch.pos.device)
+        if t is None:
+            t = self.sample_timesteps(num_graphs=batch.num_structures, device=batch.pos.device)
         batch_index = batch.batch
         x = batch.pos
         node_mask = batch.node_mask
@@ -287,17 +298,40 @@ class BackboneDiffusionTask:
         if not self.bond_loss_weight:
             return noise_mse, {}
 
-        bonds = batch.bond_index
-        if bonds is None:
-            raise ValueError("The auxiliary bond loss needs bond_index on the training batch")
-        dtype = torch.promote_types(x_t.dtype, torch.float32)
-        alpha_bar = self.schedule.alpha_bars.to(device=x_t.device, dtype=dtype)[t][batch_index]
-        bonds = bonds[:, alpha_bar[bonds[0]] >= self.bond_min_alpha_bar]
+        alpha_bar, bonds = self._bond_supervision(batch, t)
+        dtype = alpha_bar.dtype
         alpha_bar = alpha_bar.clamp_min(self.bond_min_alpha_bar).unsqueeze(-1)
         x0_hat = (x_t.to(dtype) - (1 - alpha_bar).sqrt() * eps_hat.to(dtype)) / alpha_bar.sqrt()
         bond_loss = backbone_bond_loss(x0_hat * self.sigma_data, x, bonds, node_mask)
         loss = noise_mse + self.bond_loss_weight * bond_loss
         return loss, {"train_noise_mse": noise_mse, "train_bond_loss": bond_loss}
+
+    def accumulated_losses(
+        self, model: Denoiser, batches: list[Any], device: torch.device,
+    ) -> Iterator[tuple[torch.Tensor, dict[str, torch.Tensor]]]:
+        """Weight noise by valid atoms and geometry by supervised bonds across the window."""
+        timesteps = [
+            self.sample_timesteps(num_graphs=batch.num_structures, device=batch.pos.device) for batch in batches
+        ]
+        atom_counts = [
+            batch.num_atoms if batch.node_mask is None else int(batch.node_mask.sum()) for batch in batches
+        ]
+        bond_counts = [0] * len(batches)
+        if self.bond_loss_weight:
+            bond_counts = [
+                int(_backbone_bond_mask(self._bond_supervision(batch, t)[1], batch.node_mask).sum())
+                for batch, t in zip(batches, timesteps)
+            ]
+        total_atoms = max(sum(atom_counts), 1)
+        total_bonds = max(sum(bond_counts), 1)
+        for batch, t, atoms, bonds in zip(batches, timesteps, atom_counts, bond_counts):
+            loss, metrics = self.loss_with_metrics(model, to_device(batch, device), t=t.to(device))
+            if self.bond_loss_weight:
+                noise = metrics["train_noise_mse"] * (atoms / total_atoms)
+                bond = metrics["train_bond_loss"] * (bonds / total_bonds)
+                yield noise + self.bond_loss_weight * bond, {"train_noise_mse": noise, "train_bond_loss": bond}
+            else:
+                yield loss * (atoms / total_atoms), {}
 
     def evaluate(
         self,

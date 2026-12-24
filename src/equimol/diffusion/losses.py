@@ -62,6 +62,14 @@ def coordinate_noise_mse(
     return (per_node_loss * weights).sum() / denom
 
 
+def _backbone_bond_mask(bond_index: torch.Tensor, node_mask: torch.Tensor | None) -> torch.Tensor:
+    src, dst = bond_index
+    keep = src < dst
+    if node_mask is not None:
+        keep = keep & node_mask[src] & node_mask[dst]
+    return keep
+
+
 def backbone_bond_loss(
     x0_hat: torch.Tensor,
     x0: torch.Tensor,
@@ -91,16 +99,12 @@ def backbone_bond_loss(
     if x0.device != x0_hat.device or bond_index.device != x0_hat.device:
         raise ValueError("x0, x0_hat, and bond_index must be on the same device")
 
-    src, dst = bond_index
-    keep = src < dst
     if node_mask is not None:
         if node_mask.shape != (len(x0_hat),) or node_mask.dtype != torch.bool:
             raise ValueError("node_mask must be a boolean tensor with shape [N]")
         if node_mask.device != x0_hat.device:
             raise ValueError("node_mask must be on the same device as x0_hat")
-        keep = keep & node_mask[src] & node_mask[dst]
-
-    src, dst = bond_index[:, keep]
+    src, dst = bond_index[:, _backbone_bond_mask(bond_index, node_mask)]
     if not src.numel():
         return x0_hat[:0].sum()
 

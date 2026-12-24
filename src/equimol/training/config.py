@@ -32,6 +32,7 @@ class TrainerConfig:
         grad_clip: Max global gradient norm, or None for no clipping.
         ema_decay: Exponential-moving-average decay of the weights in (0, 1),
             or None to disable. Typical: 0.99-0.999.
+        accumulation_steps: Maximum number of microbatches per optimizer update.
     """
 
     epochs: int
@@ -40,6 +41,7 @@ class TrainerConfig:
     select_metric: str = "loss"
     grad_clip: float | None = None
     ema_decay: float | None = None
+    accumulation_steps: int = 1
 
     def __post_init__(self) -> None:
         """Validate the settings and normalise checkpoint_path to a Path."""
@@ -47,6 +49,8 @@ class TrainerConfig:
             raise ValueError(f"epochs must be positive, got {self.epochs}")
         if self.eval_every <= 0:
             raise ValueError(f"eval_every must be positive, got {self.eval_every}")
+        if type(self.accumulation_steps) is not int or self.accumulation_steps < 1:
+            raise ValueError("accumulation_steps must be a positive integer")
         if self.grad_clip is not None and self.grad_clip <= 0:
             raise ValueError(f"if grad_clip is enabled, it must be positive, got {self.grad_clip}")
         if self.ema_decay is not None and not 0 < self.ema_decay < 1:

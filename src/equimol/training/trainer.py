@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import dataclasses
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -228,17 +229,28 @@ class Trainer:
 
     # ----- internals -----
 
+    def _window_losses(self, batches: list[Any]) -> Iterator[torch.Tensor]:
+        accumulated_losses = getattr(self.task, "accumulated_losses", None)
+        if len(batches) > 1 and accumulated_losses is not None:
+            for loss, _ in accumulated_losses(self.model, batches, self.device):
+                yield loss
+        else:
+            for batch in batches:
+                loss = self.task.loss(self.model, to_device(batch, device=self.device))
+                yield loss if len(batches) == 1 else loss / len(batches)
+
     def _train_epoch(self, loader: Any) -> dict[str, float]:
         """Run one training epoch and report loss and clipping diagnostics."""
         self.model.train()
         total_loss = 0.0
-        num_batches = 0
+        updates = 0
         peak_grad_norm = None
-        for batch in loader:
-            batch = to_device(batch, device=self.device)
+        batches = iter(loader)
+        while window := list(islice(batches, self.config.accumulation_steps)):
             self.optimizer.zero_grad(set_to_none=True)
-            loss = self.task.loss(self.model, batch)
-            loss.backward()
+            for loss in self._window_losses(window):
+                loss.backward()
+                total_loss += loss.detach()
             if self.config.grad_clip is not None:
                 grad_norm = torch.nn.utils.clip_grad_norm_(
                     self.model.parameters(), max_norm=self.config.grad_clip, error_if_nonfinite=True,
@@ -247,12 +259,11 @@ class Trainer:
             self.optimizer.step()
             if self.ema is not None:
                 self.ema.update_parameters(self.model)
-            total_loss += loss.item()
-            num_batches += 1
+            updates += 1
 
-        if num_batches == 0:
+        if updates == 0:
             raise ValueError("train loader is empty; cannot train an epoch with no batches")
-        metrics = {"train_loss": total_loss / num_batches}
+        metrics = {"train_loss": total_loss.item() / updates}
         if peak_grad_norm is not None:
             metrics["train_grad_norm_max"] = peak_grad_norm.item()
         return metrics
