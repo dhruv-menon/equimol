@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 
 import torch
+from e3nn.o3 import Irreps
 from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
@@ -219,6 +220,7 @@ def build_denoiser(pipeline: GraphPipeline, args: argparse.Namespace) -> Backbon
     backbone_options = {}
     if args.backbone == "nequip-e3":
         backbone_options["radial_init_gain"] = getattr(args, "radial_init_gain", 1.0)
+        backbone_options["irreps_target"] = getattr(args, "irreps_target", None)
     backbone = build_backbone(
         args.backbone,
         in_dim=pipeline.node_dim + args.time_dim,
@@ -263,6 +265,7 @@ def checkpoint_metadata(
         "hidden_dim": args.hidden_dim,
         "num_layers": args.num_layers,
         "radial_init_gain": args.radial_init_gain,
+        "irreps_target": args.irreps_target,
         "node_dim": pipeline.node_dim,
         "edge_dim": pipeline.edge_dim,
         "pipeline": pipeline_spec(args),
@@ -296,6 +299,7 @@ def main() -> None:
                         help="which registered backbone to train")
     parser.add_argument("--hidden-dim", type=int, default=128)
     parser.add_argument("--num-layers", type=int, default=6)
+    parser.add_argument("--irreps-target", type=Irreps, help="NequIP hidden irreps, including a 1o vector channel")
     parser.add_argument("--radial-init-gain", type=float, help="NequIP radial output gain at initialization (default 1)")
     parser.add_argument("--time-dim", type=int, default=32)
     parser.add_argument("--knn", type=int, default=16)
@@ -318,6 +322,12 @@ def main() -> None:
         parser.error("--bond-loss-weight must be finite and non-negative")
     if not 0 < args.bond_min_alpha_bar <= 1:
         parser.error("--bond-min-alpha-bar must be in (0, 1]")
+    if args.irreps_target is not None:
+        if args.backbone != "nequip-e3":
+            parser.error("--irreps-target requires --backbone nequip-e3")
+        if not args.irreps_target.count("1o"):
+            parser.error("--irreps-target must include at least one 1o vector channel")
+        args.irreps_target = str(args.irreps_target.simplify())
     if args.radial_init_gain is not None:
         if args.backbone != "nequip-e3":
             parser.error("--radial-init-gain requires --backbone nequip-e3")
@@ -331,12 +341,17 @@ def main() -> None:
             parser.error(f"checkpoint not found at {args.resume_from}")
         checkpoint = torch.load(args.resume_from, map_location="cpu", weights_only=True)
         start_epoch = checkpoint["epoch"]
-        saved_gain = checkpoint.get("metadata", {}).get("radial_init_gain", 1.0)
+        metadata = checkpoint.get("metadata", {})
+        saved_gain = metadata.get("radial_init_gain", 1.0)
+        saved_irreps = metadata.get("irreps_target")
         del checkpoint
         if args.epochs <= start_epoch:
             parser.error(f"--epochs must exceed the checkpoint epoch ({start_epoch})")
         if args.radial_init_gain is not None and args.radial_init_gain != saved_gain:
             parser.error("--radial-init-gain can only be changed for a fresh run")
+        if args.irreps_target is not None and args.irreps_target != saved_irreps:
+            parser.error("--irreps-target can only be changed for a fresh run")
+        args.irreps_target = saved_irreps
     if args.radial_init_gain is None:
         args.radial_init_gain = saved_gain
 

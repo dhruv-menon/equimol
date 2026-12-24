@@ -99,12 +99,16 @@ def build_pipeline(metadata: dict) -> GraphPipeline:
 
 
 def build_denoiser(metadata: dict, pipeline: GraphPipeline) -> BackboneDenoiser:
+    backbone_options = {}
+    if metadata["backbone"] == "nequip-e3":
+        backbone_options["irreps_target"] = metadata.get("irreps_target")
     backbone = build_backbone(
         metadata["backbone"],
         in_dim=pipeline.node_dim + metadata["time_dim"],
         edge_dim=pipeline.edge_dim,
         hidden_dim=metadata["hidden_dim"],
         num_layers=metadata["num_layers"],
+        **backbone_options,
     )
     return BackboneDenoiser(backbone, time_dim=metadata["time_dim"])
 
