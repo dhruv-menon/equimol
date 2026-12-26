@@ -32,6 +32,7 @@ def _channelwise_tensor_product(
     irreps_in: o3.Irreps,
     irreps_edge: o3.Irreps,
     irreps_target: o3.Irreps,
+    sort: bool = True,
 ) -> o3.TensorProduct:
     """
     Construct an externally weighted, channel-wise equivariant tensor
@@ -157,14 +158,179 @@ def _channelwise_tensor_product(
     #   edge_weights       : (E, tp.weight_numel)
     #   messages           : (E, tp.irreps_out.dim)
 
+    # Sort the output blocks by irrep, and remap each instruction onto its new
+    # destination. Irreps.sort() returns p with p[old_block] = new_block, so the tensor
+    # product writes the same data into a layout whose identical irreps are adjacent.
+    # That layout is what lets the caller declare the following equivariant linear over
+    # irreps_out.simplify(): merging adjacent identical blocks leaves the flat element
+    # order untouched, so no tensor is permuted at runtime, and one wide block replaces
+    # a dozen narrow ones.
+    #
+    # It is not a free relabelling, though. It permutes the blocks that linear reads
+    # while leaving its flat weight the same size, so weights trained against the
+    # unsorted layout load without complaint and mean something else. Hence an explicit
+    # option, recorded in the checkpoint, rather than an unconditional improvement.
+
+    outputs = o3.Irreps(outputs)
+    if sort:
+        outputs, permutation, _ = outputs.sort()
+        instructions = [
+            (in_index, edge_index, permutation[out_index], mode, has_weight)
+            for in_index, edge_index, out_index, mode, has_weight in instructions
+        ]
+
     return o3.TensorProduct(
         irreps_in1=irreps_in,
         irreps_in2=irreps_edge,
-        irreps_out=o3.Irreps(outputs),
+        irreps_out=outputs,
         instructions=instructions,
         internal_weights=False,
         shared_weights=False,
     )
+
+
+class RadialMLP(nn.Module):
+    """Bias-free MLP with forward variance scaling: the tensor product's edge weights.
+
+    Shapes:
+        input: [E, radial_dim] invariant edge features
+        output: [E, weight_numel]
+
+    ``o3.TensorProduct`` is normalised on the assumption that its external weights are
+    drawn with unit variance; weights a factor g below that scale the message by exactly
+    g. A ``nn.Linear`` stack does not meet that assumption, because PyTorch's default
+    init draws from U(+/- 1/sqrt(fan_in)), whose standard deviation is 1/sqrt(3 fan_in).
+
+    So this follows NequIP's ScalarMLPFunction instead: weights are drawn from
+    U(+/- sqrt(3)), which has unit variance, and each layer scales its weight in the
+    forward pass by
+
+        alpha = gain / sqrt(fan_in),    gain = 1 on the first layer, sqrt(2) after,
+
+    which makes the layer variance-preserving (the sqrt(2) is the standard
+    rectifier gain, compensating a nonlinearity that discards roughly half the
+    input's variance). The MLP therefore passes its *input* scale through to the
+    tensor product rather than forcing every edge to unit RMS: a radial feature that
+    is small because the distance puts it in the tail of the basis stays small, so
+    the distance dependence of the weight amplitude survives.
+    """
+
+    def __init__(self, in_dim: int, hidden_dim: int, out_dim: int, depth: int = 1) -> None:
+        super().__init__()
+        if depth < 0:
+            raise ValueError("depth must be non-negative")
+        widths = [in_dim, *([hidden_dim] * depth), out_dim]
+        self.weights = nn.ParameterList(
+            nn.Parameter(torch.empty(fan_out, fan_in))
+            for fan_in, fan_out in zip(widths[:-1], widths[1:])
+        )
+        # gain 1 on the first layer, which has no nonlinearity in front of it.
+        self.alphas = [
+            (1.0 if index == 0 else math.sqrt(2.0)) / math.sqrt(fan_in)
+            for index, fan_in in enumerate(widths[:-1])
+        ]
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        for weight in self.weights:
+            # U(-sqrt(3), sqrt(3)) has variance 1; the forward alpha supplies the scale.
+            nn.init.uniform_(weight, -math.sqrt(3.0), math.sqrt(3.0))
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        for index, (weight, alpha) in enumerate(zip(self.weights, self.alphas)):
+            if index:
+                features = F.silu(features)
+            features = F.linear(features, weight * alpha)
+        return features
+
+
+class EquivariantRMSNorm(nn.Module):
+    """Scale each irrep block to unit RMS, per node, with one learned gain per channel.
+
+    Shapes:
+        input, output: [N, irreps.dim]
+
+    For a block of ``mul`` channels of an irrep with ``2l + 1`` components, write the
+    node's features as x[u, m]. The statistic is
+
+        s^2 = (1 / (mul (2l + 1))) sum_{u, m} x[u, m]^2,
+
+    a mean of squared irrep norms. Each ||x[u]||^2 is invariant under the irrep's
+    action, so s^2 is invariant under rotation and inversion and x -> w[u] x[u, m] / s
+    is equivariant.
+
+    The design follows from what must be preserved:
+        - RMS, not LayerNorm: subtracting a mean over the 2l + 1 components is not an
+          equivariant operation for l > 0 — it adds a fixed vector to an object that is
+          supposed to rotate — so nothing is centred here, scalars included.
+        - One statistic per block, shared across its channels, so the relative sizes of
+          the channels within a block survive; only the block's overall scale is set.
+        - Per node, with no running statistics, so nothing crosses between the graphs
+          batched together — unlike e3nn's BatchNorm, whose batch statistics would.
+        - eps inside the reciprocal square root, so an all-zero block maps to zero with
+          a finite gradient rather than to NaN.
+    """
+
+    def __init__(self, irreps: o3.Irreps, eps: float = 1e-6) -> None:
+        super().__init__()
+        if eps <= 0:
+            raise ValueError("eps must be positive")
+        self.irreps = o3.Irreps(irreps)
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(sum(mul for mul, _ in self.irreps)))
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        normalized = []
+        offset = 0
+        for (mul, irrep), block in zip(self.irreps, self.irreps.slices()):
+            values = features[:, block].reshape(-1, mul, irrep.dim)
+            inverse_rms = values.pow(2).mean(dim=(1, 2), keepdim=True).add(self.eps).rsqrt()
+            gain = self.weight[offset:offset + mul].reshape(1, mul, 1)
+            normalized.append((values * inverse_rms * gain).reshape(features.shape[0], -1))
+            offset += mul
+        return torch.cat(normalized, dim=-1)
+
+
+def unreachable_irreps(
+    irreps_in: o3.Irreps,
+    irreps_edge: o3.Irreps,
+    irreps_target: o3.Irreps,
+    num_layers: int,
+) -> list[o3.Irrep]:
+    """Which irreps of ``irreps_target`` no interaction can ever populate.
+
+    A requested irrep that no tensor product pathway and no self-connection reaches
+    stays identically zero for every input, and its weights never receive a gradient.
+    Asking for "0o" alongside "0e + 1o + 2e" does exactly that: no product of those
+    irreps with an even or odd spherical harmonic yields an odd scalar.
+
+    Reachability grows with depth, so it is computed to the configured depth rather
+    than from the first layer alone: an irrep absent from layer one may be built from
+    one that layer one creates. Each layer reaches
+
+        {ir in target : ir in reachable}                      (the linear self-connection)
+        union {ir in target : ir in j (x) e, j in reachable}  (the tensor product)
+
+    which is monotone, so iterating ``num_layers`` times settles it.
+    """
+
+    reachable = {irrep for _, irrep in irreps_in}
+    for _ in range(num_layers):
+        # The self-connection is an o3.Linear, so it carries an irrep only where the
+        # layer's input and output representations both hold it.
+        grown = {irrep for irrep in reachable if irrep in irreps_target}
+        for source in reachable:
+            for _, edge in irreps_edge:
+                grown.update(product for product in source * edge if product in irreps_target)
+        reachable = grown
+    return [irrep for _, irrep in irreps_target if irrep not in reachable]
+
+
+GATE_ACTIVATIONS = {"sigmoid": torch.sigmoid, "silu": F.silu}
+
+RADIAL_INITS = ("forward", "legacy")
+NORMALIZATIONS = ("rms", "none")
+IRREPS_LAYOUTS = ("sorted", "unsorted")
 
 
 class NequIPInteraction(nn.Module):
@@ -176,10 +342,30 @@ class NequIPInteraction(nn.Module):
         radial_dim: int,
         radial_hidden_dim: int,
         radial_init_gain: float = 1.0,
+        radial_init: str = "forward",
+        normalization: str = "rms",
+        gate_activation: str = "sigmoid",
+        irreps_layout: str = "sorted",
     ) -> None:
         super().__init__()
+        if irreps_layout not in IRREPS_LAYOUTS:
+            raise ValueError(f"irreps_layout must be one of {IRREPS_LAYOUTS}, got {irreps_layout!r}")
         if not math.isfinite(radial_init_gain) or radial_init_gain <= 0:
             raise ValueError("radial_init_gain must be finite and positive")
+        if radial_init not in RADIAL_INITS:
+            raise ValueError(f"radial_init must be one of {RADIAL_INITS}, got {radial_init!r}")
+        if normalization not in NORMALIZATIONS:
+            raise ValueError(f"normalization must be one of {NORMALIZATIONS}, got {normalization!r}")
+        if gate_activation not in GATE_ACTIVATIONS:
+            raise ValueError(
+                f"gate_activation must be one of {tuple(GATE_ACTIVATIONS)}, got {gate_activation!r}"
+            )
+        if radial_init == "forward" and radial_init_gain != 1.0:
+            raise ValueError(
+                "radial_init_gain only applies to radial_init='legacy': the 'forward' "
+                "initialisation already sets the weight scale, and multiplying it by a "
+                "hand-tuned gain stacks two corrections for the same thing"
+            )
 
         irreps_scalar = o3.Irreps([(mul, ir) for mul, ir in irreps_target if ir.l == 0])
         irreps_gated = o3.Irreps([(mul, ir) for mul, ir in irreps_target if ir.l > 0])
@@ -190,24 +376,38 @@ class NequIPInteraction(nn.Module):
             irreps_scalar,
             [F.silu if ir.p == 1 else torch.tanh for _, ir in irreps_scalar],
             irreps_gates,
-            [torch.sigmoid] if irreps_gates else [],
+            [GATE_ACTIVATIONS[gate_activation]] if irreps_gates else [],
             irreps_gated,
         )
 
         self.input_mix = o3.Linear(irreps_in, irreps_in)
-        self.tp = _channelwise_tensor_product(irreps_in, irreps_edge, self.gate.irreps_in)
-        self.radial = nn.Sequential(
-            nn.Linear(radial_dim, radial_hidden_dim),
-            nn.SiLU(),
-            nn.Linear(radial_hidden_dim, self.tp.weight_numel),
+        self.tp = _channelwise_tensor_product(
+            irreps_in, irreps_edge, self.gate.irreps_in, sort=irreps_layout == "sorted",
         )
-        radial_output = self.radial[-1]
-        with torch.no_grad():
-            radial_output.weight.mul_(radial_init_gain)
-            radial_output.bias.mul_(radial_init_gain)
-            
-        self.message_mix = o3.Linear(self.tp.irreps_out, self.gate.irreps_in)
+        if radial_init == "forward":
+            self.radial = RadialMLP(radial_dim, radial_hidden_dim, self.tp.weight_numel)
+        else:
+            self.radial = nn.Sequential(
+                nn.Linear(radial_dim, radial_hidden_dim),
+                nn.SiLU(),
+                nn.Linear(radial_hidden_dim, self.tp.weight_numel),
+            )
+            radial_output = self.radial[-1]
+            with torch.no_grad():
+                radial_output.weight.mul_(radial_init_gain)
+                radial_output.bias.mul_(radial_init_gain)
+
+        # Under the sorted layout identical irreps are adjacent, so simplify() merges
+        # them without moving any element: one wide equivariant linear in place of one
+        # per pathway, at the same parameter count and the same output distribution.
+        irreps_mid = self.tp.irreps_out
+        if irreps_layout == "sorted":
+            irreps_mid = irreps_mid.simplify()
+        self.message_mix = o3.Linear(irreps_mid, self.gate.irreps_in)
         self.self_connection = o3.Linear(irreps_in, self.gate.irreps_in)
+        self.norm = (
+            EquivariantRMSNorm(self.gate.irreps_in) if normalization == "rms" else None
+        )
 
     def forward(
         self,
@@ -223,10 +423,19 @@ class NequIPInteraction(nn.Module):
             message = tp(input_mix(states)[src], harmonics, weights)
             pooled = sum messages at dst / sqrt(max(indegree, 1)) [N, tp.irreps_out.dim]
             pre_gate = message_mix(pooled) + self_connection(states)
-            output = gate(pre_gate)
+            output = gate(norm(pre_gate))
 
-        Gate applies SiLU to 0e scalars and one even sigmoid gate per
-        non-scalar channel (shared across that channel's 2l + 1 components).
+        Gate applies SiLU to 0e scalars and one even gate per non-scalar channel
+        (shared across that channel's 2l + 1 components).
+
+        The normalisation sits on the sum of the two pathways rather than on either
+        alone. Both reasons point there. The gate is the one scale-sensitive step in
+        the block — gating scalars far below unit magnitude leave every sigmoid near
+        0.5, so the gate passes a constant instead of selecting — and normalising its
+        input sets that operating point. And message and self-connection enter the
+        residual sum at scales that differ by a factor of several; normalising after
+        they meet fixes the block's output scale while leaving their ratio, which is
+        what the weights are free to learn, alone.
         """
         src, dst = edge_index
         num_nodes = states.size(0)
@@ -236,12 +445,59 @@ class NequIPInteraction(nn.Module):
         degree = segment_sum(message.new_ones((dst.numel(), 1)), dst, num_nodes)
         pooled = pooled * degree.clamp_min(1).rsqrt()
         pre_gate = self.message_mix(pooled) + self.self_connection(states)
+        if self.norm is not None:
+            pre_gate = self.norm(pre_gate)
         return self.gate(pre_gate)
+
+
+# What a checkpoint written before the radial and normalisation correction was trained
+# with. A run recorded none of these keys, so a loader that finds them missing must
+# rebuild the old architecture to load its weights strictly.
+LEGACY_OPTIONS = {
+    "radial_init": "legacy",
+    "normalization": "none",
+    "gate_activation": "sigmoid",
+    "irreps_layout": "unsorted",
+}
 
 
 @register("nequip-e3")
 class NequIP(Backbone):
-    """General implementation of a NequIP-style neural network."""
+    """General implementation of a NequIP-style neural network.
+
+    Options:
+        radial_init: "forward" draws the radial MLP's weights with unit variance and
+            scales each layer by gain / sqrt(fan_in) in the forward pass, as NequIP's
+            ScalarMLPFunction does, so the weights reaching the tensor product meet the
+            unit-variance scale its normalisation assumes. "legacy" is the earlier
+            nn.Linear stack, whose default init lands roughly an order of magnitude
+            below that; it exists to reload checkpoints trained before the correction,
+            and only it accepts ``radial_init_gain``.
+        normalization: "rms" applies EquivariantRMSNorm to the gate input. Needed
+            whenever the radial weights are at their proper scale: unit-variance
+            messages compound through an unnormalised residual stack.
+        irreps_layout: "sorted" puts the tensor product's identical output irreps in
+            adjacent blocks, so one wide equivariant linear replaces a dozen narrow ones
+            at the same parameter count, as official NequIP does. "unsorted" is the
+            earlier pathway order; the two layouts give an o3.Linear of identical size
+            but read it differently, so a checkpoint must be rebuilt with the layout it
+            was trained on.
+        gate_activation: the nonlinearity on the gating scalars. "sigmoid" is this
+            model's default; official NequIP uses "silu" for even-parity gates.
+
+    Deviations from official NequIP (v0.19.2), all deliberate:
+        - Messages are divided by sqrt(indegree) per node, where NequIP divides by a
+          fixed sqrt(avg_num_neighbors) taken from the dataset. With a k-NN builder the
+          indegree is k for every real node, so the two agree up to a constant.
+        - The self-connection is a plain o3.Linear. NequIP makes it a tensor product
+          with a one-hot species attribute; here residue and atom identity already
+          reach the model through ``graph.h``.
+        - Radial features come from the GraphPipeline (a Gaussian basis, sequence
+          separation, a bonded flag) rather than from a Bessel basis and envelope built
+          inside the block.
+        - Gating defaults to sigmoid rather than NequIP's SiLU, which ``gate_activation``
+          exposes.
+    """
     symmetry = "E3"
 
     def __init__(
@@ -254,6 +510,10 @@ class NequIP(Backbone):
         max_l: int = 2,
         irreps_target: str | None = None,
         radial_init_gain: float = 1.0,
+        radial_init: str = "forward",
+        normalization: str = "rms",
+        gate_activation: str = "sigmoid",
+        irreps_layout: str = "sorted",
     ) -> None:
         super().__init__()
         if hidden_dim < 1 or num_layers < 1:
@@ -272,11 +532,26 @@ class NequIP(Backbone):
         target = o3.Irreps(irreps_target).simplify()
         if not target.dim:
             raise ValueError("irreps_target must contain at least one channel")
+
+        unreachable = unreachable_irreps(irreps, self.irreps_edge, target, num_layers)
+        if unreachable:
+            names = ", ".join(str(irrep) for irrep in unreachable)
+            raise ValueError(
+                f"irreps_target asks for {names}, which no tensor product pathway and no "
+                f"self-connection can populate in {num_layers} layers from {irreps} with "
+                f"spherical harmonics up to l={max_l}. Those channels would stay zero and "
+                f"never receive a gradient. Raise max_l, or add an irrep that couples to them."
+            )
+
         self.layers = nn.ModuleList()
         for _ in range(num_layers):
             layer = NequIPInteraction(
                 irreps, self.irreps_edge, target, edge_dim + 1, radial_hidden_dim,
                 radial_init_gain=radial_init_gain,
+                radial_init=radial_init,
+                normalization=normalization,
+                gate_activation=gate_activation,
+                irreps_layout=irreps_layout,
             )
             self.layers.append(layer)
             irreps = layer.gate.irreps_out
