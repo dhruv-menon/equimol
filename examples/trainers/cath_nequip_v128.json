@@ -12,5 +12,8 @@
   "hidden_dim": 128,
   "irreps_target": "128x0e + 128x1o + 16x2e",
   "radial_init_gain": 3.0,
+  "radial_init": "legacy",
+  "normalization": "none",
+  "irreps_layout": "unsorted",
   "seed": 0
 }
