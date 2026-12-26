@@ -676,8 +676,11 @@ def test_the_reporting_task_passes_the_loss_through_untouched(corpus, tmp_path):
 
 
 @pytest.mark.parametrize("architecture, expected", [
-    ([], {"radial_init": "forward", "normalization": "rms", "gate_activation": "sigmoid",
+    ([], {"radial_init": "legacy", "normalization": "none", "gate_activation": "sigmoid",
           "irreps_layout": "sorted"}),
+    (["--radial-init", "forward", "--normalization", "rms", "--gate-activation", "silu"],
+     {"radial_init": "forward", "normalization": "rms", "gate_activation": "silu",
+      "irreps_layout": "sorted"}),
     (["--radial-init", "legacy", "--normalization", "none", "--irreps-layout", "unsorted"],
      {"radial_init": "legacy", "normalization": "none", "gate_activation": "sigmoid",
       "irreps_layout": "unsorted"}),

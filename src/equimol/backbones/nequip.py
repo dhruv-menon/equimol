@@ -342,8 +342,8 @@ class NequIPInteraction(nn.Module):
         radial_dim: int,
         radial_hidden_dim: int,
         radial_init_gain: float = 1.0,
-        radial_init: str = "forward",
-        normalization: str = "rms",
+        radial_init: str = "legacy",
+        normalization: str = "none",
         gate_activation: str = "sigmoid",
         irreps_layout: str = "sorted",
     ) -> None:
@@ -465,17 +465,25 @@ LEGACY_OPTIONS = {
 class NequIP(Backbone):
     """General implementation of a NequIP-style neural network.
 
-    Options:
+    Options, and what is known about them. The two that change how the model computes
+    default to the architecture that trains best so far, which is the earlier one:
+    "forward" plus "rms" is scale-correct at initialisation and measurably worse after
+    12 epochs on a CATH subset (denoise_mse 0.798 against 0.686 at matched epochs), so
+    the scale mismatch it fixes is evidently not what limits this model.
+
         radial_init: "forward" draws the radial MLP's weights with unit variance and
             scales each layer by gain / sqrt(fan_in) in the forward pass, as NequIP's
             ScalarMLPFunction does, so the weights reaching the tensor product meet the
             unit-variance scale its normalisation assumes. "legacy" is the earlier
             nn.Linear stack, whose default init lands roughly an order of magnitude
             below that; it exists to reload checkpoints trained before the correction,
-            and only it accepts ``radial_init_gain``.
-        normalization: "rms" applies EquivariantRMSNorm to the gate input. Needed
-            whenever the radial weights are at their proper scale: unit-variance
-            messages compound through an unnormalised residual stack.
+            and only it accepts ``radial_init_gain``. It is the default.
+        normalization: "rms" applies EquivariantRMSNorm to the gate input, which is
+            required whenever the radial weights are at their proper scale, since
+            unit-variance messages compound through an unnormalised residual stack. It
+            normalises every block's output with no bypass, so nothing accumulates
+            across layers and the readout can express a node's output magnitude only
+            through the gate; that may be why it costs accuracy here. Default "none".
         irreps_layout: "sorted" puts the tensor product's identical output irreps in
             adjacent blocks, so one wide equivariant linear replaces a dozen narrow ones
             at the same parameter count, as official NequIP does. "unsorted" is the
@@ -510,8 +518,8 @@ class NequIP(Backbone):
         max_l: int = 2,
         irreps_target: str | None = None,
         radial_init_gain: float = 1.0,
-        radial_init: str = "forward",
-        normalization: str = "rms",
+        radial_init: str = "legacy",
+        normalization: str = "none",
         gate_activation: str = "sigmoid",
         irreps_layout: str = "sorted",
     ) -> None:
