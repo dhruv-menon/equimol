@@ -677,14 +677,18 @@ def test_the_reporting_task_passes_the_loss_through_untouched(corpus, tmp_path):
 
 @pytest.mark.parametrize("architecture, expected", [
     ([], {"radial_init": "legacy", "normalization": "none", "gate_activation": "sigmoid",
-          "irreps_layout": "sorted", "residual": "none"}),
+          "irreps_layout": "sorted", "residual": "none", "node_mixing": "none",
+          "residual_scale": 1.0}),
     (["--radial-init", "forward", "--normalization", "rms", "--gate-activation", "silu",
-      "--residual", "identity"],
+      "--residual", "identity", "--node-mixing", "contractions",
+      "--residual-scale", "0.408"],
      {"radial_init": "forward", "normalization": "rms", "gate_activation": "silu",
-      "irreps_layout": "sorted", "residual": "identity"}),
+      "irreps_layout": "sorted", "residual": "identity",
+      "node_mixing": "contractions", "residual_scale": 0.408}),
     (["--radial-init", "legacy", "--normalization", "none", "--irreps-layout", "unsorted"],
      {"radial_init": "legacy", "normalization": "none", "gate_activation": "sigmoid",
-      "irreps_layout": "unsorted", "residual": "none"}),
+      "irreps_layout": "unsorted", "residual": "none", "node_mixing": "none",
+          "residual_scale": 1.0}),
 ])
 def test_nequip_architecture_options_round_trip_through_the_sampler(
     corpus, tmp_path, monkeypatch, architecture, expected,
@@ -716,7 +720,8 @@ def test_sampler_rebuilds_the_legacy_architecture_when_metadata_predates_it(
 
     checkpoint_path = tmp_path / "ckpt.pt"
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    for key in ("radial_init", "normalization", "gate_activation", "irreps_layout", "residual"):
+    for key in ("radial_init", "normalization", "gate_activation", "irreps_layout", "residual",
+                "node_mixing", "residual_scale"):
         del checkpoint["metadata"][key]
     torch.save(checkpoint, checkpoint_path)
 

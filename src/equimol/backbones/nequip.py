@@ -326,12 +326,131 @@ def unreachable_irreps(
     return [irrep for _, irrep in irreps_target if irrep not in reachable]
 
 
+class InvariantNodeMixing(nn.Module):
+    """PaiNN's on-node contractions, for l = 1 and every higher order present.
+
+    Shapes:
+        input, output: [N, irreps.dim] — the same representation, so the caller can
+        add the output to its input.
+
+    Message passing is the only place a NequIP interaction mixes anything, and it mixes
+    along edges. This adds the pathway PaiNN has and NequIP does not: one that acts on a
+    single node, feeding the magnitude of its own higher-order features back into its
+    scalars, and letting those scalars steer the higher-order features in return.
+
+    For each block of ``mul`` channels of an irrep with ``d = 2l + 1`` components, two
+    independent channel mixings (``d``-blind, so equivariant) give
+
+        A = W_a(x),   B = W_b(x),
+
+    from which two rotationally invariant quantities per channel follow:
+
+        magnitude[u] = ||B[u]||,    contraction[u] = <A[u], B[u]>.
+
+    e3nn's real irreps act by orthogonal matrices, so the plain sum over the d
+    components is the invariant inner product — for l = 2 that is the Frobenius inner
+    product of the traceless symmetric tensors the five components encode, and no
+    Clebsch-Gordan machinery is needed to form it.
+
+    Those invariants join the node's scalars in one MLP, whose outputs are a shift on
+    the scalars, a weight on each contraction, and one signed gain per higher-order
+    channel:
+
+        scalars     <- shift + sum_l gate_l * contraction_l
+        x_l[u, m]   <- gain_l[u] * A_l[u, m].
+
+    The gains are signed and unbounded, unlike the Gate's, so this branch can amplify a
+    higher-order channel as well as damp it, and ``contraction`` carries the sign that
+    the magnitude alone discards. ``A`` is reused as the output direction rather than a
+    third mixing, which keeps the branch at two channel mixings per block.
+
+    Equivariance holds because every coefficient multiplying an l > 0 feature is
+    invariant, and parity because ``magnitude`` and ``contraction`` are both even
+    (a product of two features of equal parity), so they only ever enter scalars of the
+    parity they already had.
+    """
+
+    def __init__(self, irreps: o3.Irreps, hidden_dim: int | None = None, eps: float = 1e-8) -> None:
+        super().__init__()
+        if eps <= 0:
+            raise ValueError("eps must be positive")
+        self.irreps = o3.Irreps(irreps)
+        self.eps = eps
+        self.scalar_blocks = [block for (_, ir), block in zip(self.irreps, self.irreps.slices()) if ir.l == 0]
+        self.higher = [
+            (mul, ir.dim, block)
+            for (mul, ir), block in zip(self.irreps, self.irreps.slices())
+            if ir.l > 0
+        ]
+        scalar_dim = sum(block.stop - block.start for block in self.scalar_blocks)
+        higher_mul = sum(mul for mul, _, _ in self.higher)
+        if not self.higher or not scalar_dim:
+            # Nothing to feed back, or nowhere to feed it: the branch is the identity.
+            self.mix_a = self.mix_b = self.update = None
+            return
+
+        self.mix_a = nn.ModuleList(nn.Linear(mul, mul, bias=False) for mul, _, _ in self.higher)
+        self.mix_b = nn.ModuleList(nn.Linear(mul, mul, bias=False) for mul, _, _ in self.higher)
+        width = hidden_dim or scalar_dim
+        self.update = nn.Sequential(
+            # Invariants in: the scalars themselves, plus a magnitude and a contraction
+            # per higher-order channel.
+            nn.Linear(scalar_dim + 2 * higher_mul, width),
+            nn.SiLU(),
+            # Out: a scalar shift, one weight per contraction, one gain per channel.
+            nn.Linear(width, scalar_dim + 2 * higher_mul),
+        )
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        if self.update is None:
+            return torch.zeros_like(features)
+        scalars = torch.cat([features[:, block] for block in self.scalar_blocks], dim=-1)
+
+        directions, magnitudes, contractions = [], [], []
+        for index, (mul, dim, block) in enumerate(self.higher):
+            values = features[:, block].reshape(-1, mul, dim)
+            a = self.mix_a[index](values.mT).mT
+            b = self.mix_b[index](values.mT).mT
+            # sqrt(sum + eps), not vector_norm: the norm's gradient is undefined where a
+            # channel is exactly zero, which l > 0 features are at the first interaction.
+            magnitudes.append(b.pow(2).sum(dim=-1).add(self.eps).sqrt())
+            contractions.append((a * b).sum(dim=-1))
+            directions.append(a)
+
+        invariants = torch.cat([scalars, *magnitudes, *contractions], dim=-1)
+        shift, weights, gains = self.update(invariants).split(
+            [scalars.shape[-1], sum(m for m, _, _ in self.higher), sum(m for m, _, _ in self.higher)],
+            dim=-1,
+        )
+
+        update = torch.zeros_like(features)
+        offset = 0
+        for block in self.scalar_blocks:
+            span = block.stop - block.start
+            update[:, block] = shift[:, offset:offset + span]
+            offset += span
+        # Every contraction is weighted and summed into the first scalar block. The MLP
+        # has already mixed them channel by channel, so one reduction keeps the branch
+        # cheap without losing which channel contributed what.
+        weighted = (weights * torch.cat(contractions, dim=-1)).sum(dim=-1, keepdim=True)
+        first = self.scalar_blocks[0]
+        update[:, first] = update[:, first] + weighted
+
+        offset = 0
+        for index, (mul, _, block) in enumerate(self.higher):
+            gain = gains[:, offset:offset + mul].reshape(-1, mul, 1)
+            update[:, block] = (gain * directions[index]).reshape(features.shape[0], -1)
+            offset += mul
+        return update
+
+
 GATE_ACTIVATIONS = {"sigmoid": torch.sigmoid, "silu": F.silu}
 
 RADIAL_INITS = ("forward", "legacy")
 NORMALIZATIONS = ("rms", "none")
 IRREPS_LAYOUTS = ("sorted", "unsorted")
 RESIDUALS = ("identity", "none")
+NODE_MIXINGS = ("contractions", "none")
 
 
 class NequIPInteraction(nn.Module):
@@ -348,8 +467,14 @@ class NequIPInteraction(nn.Module):
         gate_activation: str = "sigmoid",
         irreps_layout: str = "sorted",
         residual: str = "none",
+        node_mixing: str = "none",
+        residual_scale: float = 1.0,
     ) -> None:
         super().__init__()
+        if not math.isfinite(residual_scale) or residual_scale <= 0:
+            raise ValueError("residual_scale must be finite and positive")
+        if node_mixing not in NODE_MIXINGS:
+            raise ValueError(f"node_mixing must be one of {NODE_MIXINGS}, got {node_mixing!r}")
         if irreps_layout not in IRREPS_LAYOUTS:
             raise ValueError(f"irreps_layout must be one of {IRREPS_LAYOUTS}, got {irreps_layout!r}")
         if residual not in RESIDUALS:
@@ -417,6 +542,12 @@ class NequIPInteraction(nn.Module):
         # target's l > 0 blocks too, so there is nothing to add them to. From the
         # second on, input and output representations agree and the path is available.
         self.residual = residual == "identity" and irreps_in == self.gate.irreps_out
+        # The on-node branch reads and returns the block's own output representation,
+        # and its result is always added, since what it produces is an update.
+        self.mixing = (
+            InvariantNodeMixing(self.gate.irreps_out) if node_mixing == "contractions" else None
+        )
+        self.residual_scale = residual_scale
 
     def forward(
         self,
@@ -432,7 +563,14 @@ class NequIPInteraction(nn.Module):
             message = tp(input_mix(states)[src], harmonics, weights)
             pooled = sum messages at dst / sqrt(max(indegree, 1)) [N, tp.irreps_out.dim]
             pre_gate = message_mix(pooled) + self_connection(states)
-            output = states + gate(norm(pre_gate))   [identity residual]
+            updated = states + gate(norm(pre_gate))   [identity residual]
+            output = updated + mixing(updated)        [on-node contractions]
+
+        The block is four stages: equivariant message passing along edges, a residual
+        update from it, on-node invariant contractions, and a residual update from
+        those. Each residual is added exactly once, and the two branches read different
+        things — one the neighbourhood, one the node alone — so neither repeats the
+        other's work.
 
         Gate applies SiLU to 0e scalars and one even gate per non-scalar channel
         (shared across that channel's 2l + 1 components).
@@ -457,7 +595,10 @@ class NequIPInteraction(nn.Module):
         if self.norm is not None:
             pre_gate = self.norm(pre_gate)
         gated = self.gate(pre_gate)
-        return states + gated if self.residual else gated
+        updated = states + self.residual_scale * gated if self.residual else gated
+        if self.mixing is not None:
+            updated = updated + self.residual_scale * self.mixing(updated)
+        return updated
 
 
 # What a checkpoint written before the radial and normalisation correction was trained
@@ -469,6 +610,8 @@ LEGACY_OPTIONS = {
     "gate_activation": "sigmoid",
     "irreps_layout": "unsorted",
     "residual": "none",
+    "node_mixing": "none",
+    "residual_scale": 1.0,
 }
 
 
@@ -478,8 +621,9 @@ class NequIP(Backbone):
 
     Options, and what is known about them. The two that change how the model computes
     default to the architecture that trains best so far, which is the earlier one:
-    "forward" plus "rms" is scale-correct at initialisation and measurably worse after
-    12 epochs on a CATH subset (denoise_mse 0.798 against 0.686 at matched epochs), so
+    "forward" plus "rms" is scale-correct at initialisation and trained worse, reaching
+    denoise_mse 0.746 at epoch 12 against 0.635 for "legacy" with gain 3.0 — one seed,
+    96 chains, 12 epochs, which ranks the two but settles nothing about convergence. So
     the scale mismatch it fixes is evidently not what limits this model.
 
         radial_init: "forward" draws the radial MLP's weights with unit variance and
@@ -501,6 +645,15 @@ class NequIP(Backbone):
             earlier pathway order; the two layouts give an o3.Linear of identical size
             but read it differently, so a checkpoint must be rebuilt with the layout it
             was trained on.
+        residual_scale: a constant on both residual updates. An identity path adds each
+            block's update to the stream, so variance accumulates with depth: measured
+            over six layers the l = 1 block grows about 1.75x per layer, and the
+            gradient norm reaches roughly 100x PaiNN's, which a grad_clip of 1.0 would
+            then spend most of training truncating. Scaling the updates by
+            1 / sqrt(num_layers) holds the accumulated variance at the scale of one
+            block. Only meaningful alongside residual="identity" or node_mixing.
+        node_mixing: "contractions" adds the on-node branch described by
+            InvariantNodeMixing, which is the pathway PaiNN has and NequIP lacks.
         residual: "identity" adds the block's input to its output wherever the two
             representations agree, which is every interaction after the first. Without
             it the only route from one layer to the next is the learned
@@ -540,6 +693,8 @@ class NequIP(Backbone):
         gate_activation: str = "sigmoid",
         irreps_layout: str = "sorted",
         residual: str = "none",
+        node_mixing: str = "none",
+        residual_scale: float = 1.0,
     ) -> None:
         super().__init__()
         if hidden_dim < 1 or num_layers < 1:
@@ -579,6 +734,8 @@ class NequIP(Backbone):
                 gate_activation=gate_activation,
                 irreps_layout=irreps_layout,
                 residual=residual,
+                node_mixing=node_mixing,
+                residual_scale=residual_scale,
             )
             self.layers.append(layer)
             irreps = layer.gate.irreps_out
