@@ -336,3 +336,78 @@ def test_radial_init_gain_is_refused_outside_legacy_initialization():
     with pytest.raises(ValueError, match="legacy"):
         NequIP(in_dim=5, edge_dim=3, hidden_dim=8, num_layers=2,
                radial_init="forward", radial_init_gain=3.0)
+
+
+def test_identity_residual_adds_the_block_input_where_representations_agree():
+    """From the second interaction on, the block returns its input plus the gated update."""
+    model = NequIP(in_dim=5, edge_dim=3, hidden_dim=8, num_layers=3,
+                   irreps_target="8x0e + 4x1o + 2x2e", residual="identity")
+    first, later = model.layers[0], model.layers[1]
+
+    # The first interaction is handed scalars and must produce l > 0: nothing to add to.
+    assert first.residual is False
+    assert later.residual is True
+
+    states = torch.randn(4, later.gate.irreps_out.dim)
+    edges = torch.tensor([[0, 1], [1, 2]])
+    harmonics = torch.randn(2, model.irreps_edge.dim)
+    radial_input = torch.randn(2, 4)
+
+    output = later(states, edges, harmonics, radial_input)
+
+    later.residual = False
+    update = later(states, edges, harmonics, radial_input)
+    torch.testing.assert_close(output, states + update)
+
+
+def test_identity_residual_survives_a_closed_gate():
+    """With the gate driven shut the update vanishes, and only the identity path carries."""
+    model = NequIP(in_dim=5, edge_dim=3, hidden_dim=8, num_layers=3,
+                   irreps_target="8x0e + 4x1o + 2x2e", residual="identity")
+    layer = model.layers[1]
+    with torch.no_grad():
+        for parameter in layer.parameters():
+            parameter.zero_()
+
+    states = torch.randn(4, layer.gate.irreps_out.dim)
+    output = layer(states, torch.tensor([[0], [1]]), torch.randn(1, model.irreps_edge.dim),
+                   torch.randn(1, 4))
+
+    scalars = o3.Irreps(str(layer.gate.irreps_out)).slices()[0]
+    # SiLU(0) = 0 for the scalars and a shut sigmoid zeroes the rest, so the update is
+    # zero everywhere and the output is exactly the input.
+    torch.testing.assert_close(output[:, scalars], states[:, scalars])
+    torch.testing.assert_close(output, states)
+
+
+def test_identity_residual_keeps_equivariance_and_defaults_off():
+    import dataclasses
+
+    assert NequIP(in_dim=5, edge_dim=3, hidden_dim=8, num_layers=2).layers[1].residual is False
+
+    model = NequIP(in_dim=5, edge_dim=3, hidden_dim=16, num_layers=3,
+                   residual="identity").eval()
+    graph = _chain_graph()
+    rotation = o3.rand_matrix()
+
+    with torch.no_grad():
+        reference = model(graph)
+        rotated = model(dataclasses.replace(graph, x=graph.x @ rotation.T + 3.0))
+
+    torch.testing.assert_close(rotated.scalars, reference.scalars, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(rotated.vectors, reference.vectors @ rotation.T,
+                               atol=1e-5, rtol=1e-4)
+
+
+def test_identity_residual_lets_magnitude_grow_with_depth():
+    """The point of the path: a deeper stack is no longer pinned to one block's scale."""
+    config = dict(in_dim=5, edge_dim=3, hidden_dim=64, num_layers=6,
+                  irreps_target="64x0e + 64x1o + 8x2e", normalization="rms")
+    graph = _chain_graph(num_nodes=64, neighbours=12)
+
+    torch.manual_seed(0)
+    without = NequIP(**config)(graph).irreps.pow(2).mean().sqrt()
+    torch.manual_seed(0)
+    with_path = NequIP(**config, residual="identity")(graph).irreps.pow(2).mean().sqrt()
+
+    assert with_path > 1.5 * without

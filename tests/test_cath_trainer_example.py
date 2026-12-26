@@ -677,13 +677,14 @@ def test_the_reporting_task_passes_the_loss_through_untouched(corpus, tmp_path):
 
 @pytest.mark.parametrize("architecture, expected", [
     ([], {"radial_init": "legacy", "normalization": "none", "gate_activation": "sigmoid",
-          "irreps_layout": "sorted"}),
-    (["--radial-init", "forward", "--normalization", "rms", "--gate-activation", "silu"],
+          "irreps_layout": "sorted", "residual": "none"}),
+    (["--radial-init", "forward", "--normalization", "rms", "--gate-activation", "silu",
+      "--residual", "identity"],
      {"radial_init": "forward", "normalization": "rms", "gate_activation": "silu",
-      "irreps_layout": "sorted"}),
+      "irreps_layout": "sorted", "residual": "identity"}),
     (["--radial-init", "legacy", "--normalization", "none", "--irreps-layout", "unsorted"],
      {"radial_init": "legacy", "normalization": "none", "gate_activation": "sigmoid",
-      "irreps_layout": "unsorted"}),
+      "irreps_layout": "unsorted", "residual": "none"}),
 ])
 def test_nequip_architecture_options_round_trip_through_the_sampler(
     corpus, tmp_path, monkeypatch, architecture, expected,
@@ -715,7 +716,7 @@ def test_sampler_rebuilds_the_legacy_architecture_when_metadata_predates_it(
 
     checkpoint_path = tmp_path / "ckpt.pt"
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    for key in ("radial_init", "normalization", "gate_activation", "irreps_layout"):
+    for key in ("radial_init", "normalization", "gate_activation", "irreps_layout", "residual"):
         del checkpoint["metadata"][key]
     torch.save(checkpoint, checkpoint_path)
 

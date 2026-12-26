@@ -331,6 +331,7 @@ GATE_ACTIVATIONS = {"sigmoid": torch.sigmoid, "silu": F.silu}
 RADIAL_INITS = ("forward", "legacy")
 NORMALIZATIONS = ("rms", "none")
 IRREPS_LAYOUTS = ("sorted", "unsorted")
+RESIDUALS = ("identity", "none")
 
 
 class NequIPInteraction(nn.Module):
@@ -346,10 +347,13 @@ class NequIPInteraction(nn.Module):
         normalization: str = "none",
         gate_activation: str = "sigmoid",
         irreps_layout: str = "sorted",
+        residual: str = "none",
     ) -> None:
         super().__init__()
         if irreps_layout not in IRREPS_LAYOUTS:
             raise ValueError(f"irreps_layout must be one of {IRREPS_LAYOUTS}, got {irreps_layout!r}")
+        if residual not in RESIDUALS:
+            raise ValueError(f"residual must be one of {RESIDUALS}, got {residual!r}")
         if not math.isfinite(radial_init_gain) or radial_init_gain <= 0:
             raise ValueError("radial_init_gain must be finite and positive")
         if radial_init not in RADIAL_INITS:
@@ -408,6 +412,11 @@ class NequIPInteraction(nn.Module):
         self.norm = (
             EquivariantRMSNorm(self.gate.irreps_in) if normalization == "rms" else None
         )
+        # An identity path needs the block to return what it was given. The first
+        # interaction cannot: it is handed hidden_dim scalars and must produce the
+        # target's l > 0 blocks too, so there is nothing to add them to. From the
+        # second on, input and output representations agree and the path is available.
+        self.residual = residual == "identity" and irreps_in == self.gate.irreps_out
 
     def forward(
         self,
@@ -423,7 +432,7 @@ class NequIPInteraction(nn.Module):
             message = tp(input_mix(states)[src], harmonics, weights)
             pooled = sum messages at dst / sqrt(max(indegree, 1)) [N, tp.irreps_out.dim]
             pre_gate = message_mix(pooled) + self_connection(states)
-            output = gate(norm(pre_gate))
+            output = states + gate(norm(pre_gate))   [identity residual]
 
         Gate applies SiLU to 0e scalars and one even gate per non-scalar channel
         (shared across that channel's 2l + 1 components).
@@ -447,7 +456,8 @@ class NequIPInteraction(nn.Module):
         pre_gate = self.message_mix(pooled) + self.self_connection(states)
         if self.norm is not None:
             pre_gate = self.norm(pre_gate)
-        return self.gate(pre_gate)
+        gated = self.gate(pre_gate)
+        return states + gated if self.residual else gated
 
 
 # What a checkpoint written before the radial and normalisation correction was trained
@@ -458,6 +468,7 @@ LEGACY_OPTIONS = {
     "normalization": "none",
     "gate_activation": "sigmoid",
     "irreps_layout": "unsorted",
+    "residual": "none",
 }
 
 
@@ -490,6 +501,12 @@ class NequIP(Backbone):
             earlier pathway order; the two layouts give an o3.Linear of identical size
             but read it differently, so a checkpoint must be rebuilt with the layout it
             was trained on.
+        residual: "identity" adds the block's input to its output wherever the two
+            representations agree, which is every interaction after the first. Without
+            it the only route from one layer to the next is the learned
+            ``self_connection``, so a gate near zero severs the l > 0 stream entirely
+            and depth cannot accumulate magnitude; PaiNN, which this model is measured
+            against, carries a true identity path for both its scalars and its vectors.
         gate_activation: the nonlinearity on the gating scalars. "sigmoid" is this
             model's default; official NequIP uses "silu" for even-parity gates.
 
@@ -522,6 +539,7 @@ class NequIP(Backbone):
         normalization: str = "none",
         gate_activation: str = "sigmoid",
         irreps_layout: str = "sorted",
+        residual: str = "none",
     ) -> None:
         super().__init__()
         if hidden_dim < 1 or num_layers < 1:
@@ -560,6 +578,7 @@ class NequIP(Backbone):
                 normalization=normalization,
                 gate_activation=gate_activation,
                 irreps_layout=irreps_layout,
+                residual=residual,
             )
             self.layers.append(layer)
             irreps = layer.gate.irreps_out
