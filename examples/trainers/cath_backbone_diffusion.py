@@ -22,6 +22,13 @@ from tqdm import tqdm
 
 from equimol.backbones import available as backbone_names
 from equimol.backbones import build as build_backbone
+from equimol.backbones.nequip import (
+    GATE_ACTIVATIONS,
+    IRREPS_LAYOUTS,
+    LEGACY_OPTIONS,
+    NORMALIZATIONS,
+    RADIAL_INITS,
+)
 from equimol.data.cath import CATHBackbones, download_chain_set
 from equimol.diffusion import cosine_beta_schedule, linear_beta_schedule
 from equimol.diffusion.schedules import DiffusionSchedule
@@ -232,6 +239,10 @@ def build_denoiser(pipeline: GraphPipeline, args: argparse.Namespace) -> Backbon
     if args.backbone == "nequip-e3":
         backbone_options["radial_init_gain"] = getattr(args, "radial_init_gain", 1.0)
         backbone_options["irreps_target"] = getattr(args, "irreps_target", None)
+        backbone_options["radial_init"] = args.radial_init
+        backbone_options["normalization"] = args.normalization
+        backbone_options["gate_activation"] = args.gate_activation
+        backbone_options["irreps_layout"] = args.irreps_layout
     backbone = build_backbone(
         args.backbone,
         in_dim=pipeline.node_dim + args.time_dim,
@@ -277,6 +288,10 @@ def checkpoint_metadata(
         "num_layers": args.num_layers,
         "radial_init_gain": args.radial_init_gain,
         "irreps_target": args.irreps_target,
+        "radial_init": args.radial_init,
+        "normalization": args.normalization,
+        "gate_activation": args.gate_activation,
+        "irreps_layout": args.irreps_layout,
         "node_dim": pipeline.node_dim,
         "edge_dim": pipeline.edge_dim,
         "pipeline": pipeline_spec(args),
@@ -337,7 +352,16 @@ def main() -> None:
     parser.add_argument("--hidden-dim", type=int, default=128)
     parser.add_argument("--num-layers", type=int, default=6)
     parser.add_argument("--irreps-target", type=Irreps, help="NequIP hidden irreps, including a 1o vector channel")
-    parser.add_argument("--radial-init-gain", type=float, help="NequIP radial output gain at initialization (default 1)")
+    parser.add_argument("--radial-init-gain", type=float,
+                        help="NequIP radial output gain at initialization; --radial-init legacy only")
+    parser.add_argument("--radial-init", choices=RADIAL_INITS, default="forward",
+                        help="NequIP radial weight scaling; 'legacy' reproduces pre-correction runs")
+    parser.add_argument("--normalization", choices=NORMALIZATIONS, default="rms",
+                        help="NequIP equivariant normalisation on the gate input")
+    parser.add_argument("--gate-activation", choices=sorted(GATE_ACTIVATIONS), default="sigmoid",
+                        help="NequIP gating nonlinearity; official NequIP uses silu")
+    parser.add_argument("--irreps-layout", choices=IRREPS_LAYOUTS, default="sorted",
+                        help="NequIP intermediate irrep order; 'unsorted' reproduces pre-correction runs")
     parser.add_argument("--time-dim", type=int, default=32)
     parser.add_argument("--knn", type=int, default=16)
     parser.add_argument("--cutoff", type=float, default=1.25, help="RBF cutoff in normalized coordinate units")
@@ -376,6 +400,16 @@ def main() -> None:
             parser.error("--radial-init-gain requires --backbone nequip-e3")
         if not math.isfinite(args.radial_init_gain) or args.radial_init_gain <= 0:
             parser.error("--radial-init-gain must be finite and positive")
+        if args.radial_init != "legacy":
+            parser.error("--radial-init-gain requires --radial-init legacy")
+    for flag, value, default in (
+        ("--radial-init", args.radial_init, "forward"),
+        ("--normalization", args.normalization, "rms"),
+        ("--gate-activation", args.gate_activation, "sigmoid"),
+        ("--irreps-layout", args.irreps_layout, "sorted"),
+    ):
+        if value != default and args.backbone != "nequip-e3":
+            parser.error(f"{flag} requires --backbone nequip-e3")
 
     start_epoch = 0
     saved_gain = 1.0
@@ -397,6 +431,14 @@ def main() -> None:
         if args.irreps_target is not None and args.irreps_target != saved_irreps:
             parser.error("--irreps-target can only be changed for a fresh run")
         args.irreps_target = saved_irreps
+        # A checkpoint from before the radial and normalisation correction records none
+        # of these, and its weights match the architecture they default to. Resuming
+        # must rebuild that architecture, not silently train a different one.
+        for option, legacy in LEGACY_OPTIONS.items():
+            saved = metadata.get(option, legacy)
+            if getattr(args, option) != saved and parser.get_default(option) != getattr(args, option):
+                parser.error(f"--{option.replace('_', '-')} can only be changed for a fresh run")
+            setattr(args, option, saved)
     if args.radial_init_gain is None:
         args.radial_init_gain = saved_gain
     if args.accumulation_steps is None:

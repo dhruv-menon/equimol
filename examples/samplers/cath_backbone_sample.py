@@ -22,6 +22,7 @@ from typing import Callable
 import torch
 
 from equimol.backbones import build as build_backbone
+from equimol.backbones.nequip import LEGACY_OPTIONS
 from equimol.data.cath import CHAIN_SET, CHAIN_SET_SPLITS, parse_chain, read_chain_set, read_splits
 from equimol.diffusion import sample_backbone_coordinates
 from equimol.diffusion.schedules import (
@@ -99,9 +100,19 @@ def build_pipeline(metadata: dict) -> GraphPipeline:
 
 
 def build_denoiser(metadata: dict, pipeline: GraphPipeline) -> BackboneDenoiser:
+    """Rebuild the denoiser a checkpoint's weights belong to.
+
+    A checkpoint written before the radial and normalisation correction records none of
+    ``radial_init``, ``normalization`` or ``gate_activation``, and its weights have
+    neither the EquivariantRMSNorm gains nor the RadialMLP layout. Defaulting the
+    missing keys to LEGACY_OPTIONS rebuilds the architecture it was trained as, so it
+    still loads strictly; a checkpoint that names them is rebuilt as it names itself.
+    """
     backbone_options = {}
     if metadata["backbone"] == "nequip-e3":
         backbone_options["irreps_target"] = metadata.get("irreps_target")
+        for option, legacy in LEGACY_OPTIONS.items():
+            backbone_options[option] = metadata.get(option, legacy)
     backbone = build_backbone(
         metadata["backbone"],
         in_dim=pipeline.node_dim + metadata["time_dim"],

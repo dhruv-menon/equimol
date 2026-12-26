@@ -42,6 +42,12 @@ trainer = importlib.util.module_from_spec(_SPEC)
 assert _SPEC.loader is not None
 _SPEC.loader.exec_module(trainer)
 
+_SAMPLER_SCRIPT = _SCRIPT.parents[1] / "samplers" / "cath_backbone_sample.py"
+_SAMPLER_SPEC = importlib.util.spec_from_file_location("cath_backbone_sample_example", _SAMPLER_SCRIPT)
+sampler_module = importlib.util.module_from_spec(_SAMPLER_SPEC)
+assert _SAMPLER_SPEC.loader is not None
+_SAMPLER_SPEC.loader.exec_module(sampler_module)
+
 LETTERS = "ARNDCQEGHILKMFPSTWYV"
 
 
@@ -272,7 +278,7 @@ def test_sampler_cli_writes_backbones_from_training_checkpoint(corpus, tmp_path,
     target = None
     if backbone == "nequip-e3":
         target = "16x0e+16x1o+2x2e"
-        feature_flags += ["--radial-init-gain", "3.0", "--irreps-target", target]
+        feature_flags += ["--radial-init", "legacy", "--radial-init-gain", "3.0", "--irreps-target", target]
     monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--schedule", schedule, "--backbone", backbone, *feature_flags))
     trainer.main()
     checkpoint_path = tmp_path / "ckpt.pt"
@@ -384,7 +390,10 @@ def test_cli_resumes_from_last_checkpoint(corpus, tmp_path, monkeypatch, capsys,
     argv = _argv(corpus, tmp_path, "--backbone", backbone, "--grad-clip", "1.0", "--bond-loss-weight", "0.05")
     target = "16x0e+16x1o+2x2e" if backbone == "nequip-e3" else None
     accumulation_steps = 2 if target is not None else 1
-    nequip_args = ["--radial-init-gain", str(gain), "--irreps-target", target] if target is not None else []
+    nequip_args = (
+        ["--radial-init", "legacy", "--radial-init-gain", str(gain), "--irreps-target", target]
+        if target is not None else []
+    )
     monkeypatch.setattr("sys.argv", [*argv, *nequip_args, "--accumulation-steps", str(accumulation_steps)])
     trainer.main()
     capsys.readouterr()
@@ -664,3 +673,52 @@ def test_the_reporting_task_passes_the_loss_through_untouched(corpus, tmp_path):
     assert returned.requires_grad
     assert "2.5000" in progress.bar.postfix
     assert wrapped.evaluate(None, loader, torch.device("cpu")) == {"denoise_mse": 0.5}
+
+
+@pytest.mark.parametrize("architecture, expected", [
+    ([], {"radial_init": "forward", "normalization": "rms", "gate_activation": "sigmoid",
+          "irreps_layout": "sorted"}),
+    (["--radial-init", "legacy", "--normalization", "none", "--irreps-layout", "unsorted"],
+     {"radial_init": "legacy", "normalization": "none", "gate_activation": "sigmoid",
+      "irreps_layout": "unsorted"}),
+])
+def test_nequip_architecture_options_round_trip_through_the_sampler(
+    corpus, tmp_path, monkeypatch, architecture, expected,
+):
+    """The checkpoint names its architecture, and the sampler rebuilds the one that loads."""
+    monkeypatch.setattr("sys.argv", _argv(
+        corpus, tmp_path, "--backbone", "nequip-e3", "--irreps-target", "16x0e+16x1o+2x2e",
+        *architecture,
+    ))
+    trainer.main()
+
+    metadata = torch.load(tmp_path / "ckpt.pt", map_location="cpu", weights_only=True)["metadata"]
+    assert {key: metadata[key] for key in expected} == expected
+
+    model, _, _, _ = sampler_module.load_run(tmp_path / "ckpt.pt", torch.device("cpu"))
+    has_norm = [layer.norm is not None for layer in model.backbone.layers]
+    assert all(has_norm) == (expected["normalization"] == "rms")
+
+
+def test_sampler_rebuilds_the_legacy_architecture_when_metadata_predates_it(
+    corpus, tmp_path, monkeypatch,
+):
+    """Checkpoints written before the correction name no architecture; they are not the new one."""
+    monkeypatch.setattr("sys.argv", _argv(
+        corpus, tmp_path, "--backbone", "nequip-e3", "--irreps-target", "16x0e+16x1o+2x2e",
+        "--radial-init", "legacy", "--normalization", "none", "--irreps-layout", "unsorted",
+    ))
+    trainer.main()
+
+    checkpoint_path = tmp_path / "ckpt.pt"
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    for key in ("radial_init", "normalization", "gate_activation", "irreps_layout"):
+        del checkpoint["metadata"][key]
+    torch.save(checkpoint, checkpoint_path)
+
+    model, _, _, _ = sampler_module.load_run(checkpoint_path, torch.device("cpu"))
+
+    assert all(layer.norm is None for layer in model.backbone.layers)
+    assert all(
+        layer.message_mix.irreps_in == layer.tp.irreps_out for layer in model.backbone.layers
+    )
