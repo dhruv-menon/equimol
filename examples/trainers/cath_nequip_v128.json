@@ -15,5 +15,8 @@
   "radial_init": "legacy",
   "normalization": "none",
   "irreps_layout": "unsorted",
+  "residual": "none",
+  "node_mixing": "none",
+  "residual_scale": 1.0,
   "seed": 0
 }

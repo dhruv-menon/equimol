@@ -411,3 +411,231 @@ def test_identity_residual_lets_magnitude_grow_with_depth():
     with_path = NequIP(**config, residual="identity")(graph).irreps.pow(2).mean().sqrt()
 
     assert with_path > 1.5 * without
+
+
+def _mixing(irreps: str):
+    from equimol.backbones.nequip import InvariantNodeMixing
+
+    return o3.Irreps(irreps), InvariantNodeMixing(o3.Irreps(irreps))
+
+
+@pytest.mark.parametrize("irreps", ["8x0e + 4x1o", "8x0e + 4x1o + 2x2e", "6x0e + 3x2e"])
+def test_node_mixing_is_equivariant_under_rotation_and_inversion(irreps):
+    """Every coefficient multiplying an l > 0 feature is a rotational invariant."""
+    irreps, mixing = _mixing(irreps)
+    torch.manual_seed(0)
+    features = torch.randn(16, irreps.dim)
+    rotation = o3.rand_matrix()
+
+    for matrix in (rotation, -rotation, -torch.eye(3)):
+        action = irreps.D_from_matrix(matrix)
+        with torch.no_grad():
+            turned, straight = mixing(features @ action.T), mixing(features) @ action.T
+        torch.testing.assert_close(turned, straight, atol=1e-4, rtol=1e-3)
+
+
+def test_node_mixing_contraction_is_the_invariant_inner_product_over_all_components():
+    """For l = 2 that is the Frobenius product of the tensors the five components carry."""
+    irreps, mixing = _mixing("4x0e + 3x2e")
+    features = torch.randn(8, irreps.dim)
+
+    block = irreps.slices()[1]
+    values = features[:, block].reshape(8, 3, 5)
+    a = mixing.mix_a[0](values.mT).mT
+    b = mixing.mix_b[0](values.mT).mT
+
+    # Summing over all five components, not three and not a subset.
+    expected = (a * b).sum(dim=-1)
+    assert expected.shape == (8, 3)
+    rotation = irreps.D_from_matrix(o3.rand_matrix())
+    turned = features @ rotation.T
+    turned_values = turned[:, block].reshape(8, 3, 5)
+    turned_a = mixing.mix_a[0](turned_values.mT).mT
+    turned_b = mixing.mix_b[0](turned_values.mT).mT
+
+    torch.testing.assert_close((turned_a * turned_b).sum(dim=-1), expected, atol=1e-4, rtol=1e-3)
+
+
+def test_node_mixing_gradients_reach_every_contraction_and_channel_mixing():
+    irreps, mixing = _mixing("8x0e + 4x1o + 2x2e")
+    features = torch.randn(6, irreps.dim, requires_grad=True)
+
+    mixing(features).pow(2).sum().backward()
+
+    for name, parameter in mixing.named_parameters():
+        assert parameter.grad is not None and parameter.grad.abs().max() > 0, name
+    assert torch.isfinite(features.grad).all()
+
+
+def test_node_mixing_is_finite_where_higher_order_features_are_exactly_zero():
+    """sqrt(sum of squares) has no gradient at zero, which is where l > 0 starts."""
+    irreps, mixing = _mixing("8x0e + 4x1o + 2x2e")
+    features = torch.zeros(4, irreps.dim, requires_grad=True)
+
+    update = mixing(features)
+    update.pow(2).sum().backward()
+
+    assert torch.isfinite(update).all() and torch.isfinite(features.grad).all()
+
+    # The magnitude itself, not just the branch output: a naive sqrt of a zero sum of
+    # squares is finite but differentiates to inf, which only shows through the
+    # magnitude's own backward pass.
+    block = irreps.slices()[1]
+    values = torch.zeros(4, 4, 3, requires_grad=True)
+    b = mixing.mix_b[0](values.mT).mT
+    magnitude = b.pow(2).sum(dim=-1).add(mixing.eps).sqrt()
+    magnitude.sum().backward()
+    assert torch.isfinite(values.grad).all()
+    assert block is not None
+
+
+def test_node_mixing_gains_are_signed_so_a_channel_can_be_amplified_or_flipped():
+    """Unlike the Gate's sigmoid, this branch is not confined to attenuating l > 0."""
+    irreps, mixing = _mixing("8x0e + 4x1o")
+    torch.manual_seed(0)
+    features = torch.randn(256, irreps.dim)
+    block = irreps.slices()[1]
+
+    with torch.no_grad():
+        update = mixing(features)[:, block].reshape(256, 4, 3)
+        direction = mixing.mix_a[0](features[:, block].reshape(256, 4, 3).mT).mT
+
+    # The update is gain * A exactly, so recover the gain and require both signs. Under
+    # a sigmoid the gain would be positive everywhere and amplification capped at one.
+    gain = (update * direction).sum(dim=-1) / direction.pow(2).sum(dim=-1)
+    torch.testing.assert_close(update, gain[..., None] * direction, atol=1e-5, rtol=1e-4)
+    # Both signs: a sigmoid gain would be positive everywhere. The attainable
+    # magnitude is a question about initialisation, not about the architecture, so
+    # it is deliberately not asserted here.
+    assert gain.min() < 0 < gain.max()
+
+
+def test_rank_two_contractions_influence_the_vector_output():
+    """l = 2 must reach the prediction, not merely exist in the representation."""
+    model = NequIP(in_dim=5, edge_dim=3, hidden_dim=32, num_layers=3,
+                   irreps_target="32x0e + 16x1o + 8x2e", residual="identity",
+                   node_mixing="contractions").eval()
+    graph = _chain_graph(in_dim=5, edge_dim=3)
+    mixing = model.layers[-1].mixing
+    # higher = [(16, 3, 1o), (8, 5, 2e)], so index 1 is the rank-2 block.
+    assert [mul for mul, _, _ in mixing.higher] == [16, 8]
+
+    with torch.no_grad():
+        reference = model(graph)
+        saved = [mixing.mix_a[1].weight.clone(), mixing.mix_b[1].weight.clone()]
+        # Silence the rank-2 contraction alone: its magnitude and inner product can no
+        # longer vary, so anything downstream that moves did so because of l = 2.
+        mixing.mix_a[1].weight.zero_()
+        mixing.mix_b[1].weight.zero_()
+        ablated = model(graph)
+        mixing.mix_a[1].weight.copy_(saved[0])
+        mixing.mix_b[1].weight.copy_(saved[1])
+        restored = model(graph)
+
+    assert not torch.allclose(reference.vectors, ablated.vectors, atol=1e-6)
+    assert not torch.allclose(reference.scalars, ablated.scalars, atol=1e-6)
+    torch.testing.assert_close(reference.vectors, restored.vectors)
+
+
+def test_node_mixing_is_the_identity_when_there_is_nothing_to_contract():
+    _, scalars_only = _mixing("8x0e")
+    _, no_scalars = _mixing("4x1o")
+
+    assert scalars_only.update is None and no_scalars.update is None
+    torch.testing.assert_close(scalars_only(torch.randn(3, 8)), torch.zeros(3, 8))
+
+
+def test_node_mixing_preserves_the_identity_residual_and_defaults_off():
+    assert NequIP(in_dim=5, edge_dim=3, hidden_dim=8, num_layers=2).layers[1].mixing is None
+
+    model = NequIP(in_dim=5, edge_dim=3, hidden_dim=8, num_layers=3,
+                   irreps_target="8x0e + 4x1o + 2x2e",
+                   residual="identity", node_mixing="contractions")
+    layer = model.layers[1]
+    assert layer.residual is True and layer.mixing is not None
+
+    states = torch.randn(4, layer.gate.irreps_out.dim)
+    edges = torch.tensor([[0, 1], [1, 2]])
+    harmonics = torch.randn(2, model.irreps_edge.dim)
+    radial_input = torch.randn(2, 4)
+
+    output = layer(states, edges, harmonics, radial_input)
+
+    mixing = layer.mixing
+    layer.mixing = None
+    message_only = layer(states, edges, harmonics, radial_input)
+    layer.mixing = mixing
+
+    # Four stages, each residual added exactly once: the on-node branch updates the
+    # message update rather than replacing it, so the identity path survives both.
+    torch.testing.assert_close(output, message_only + mixing(message_only))
+    assert not torch.allclose(output, message_only)
+    assert not torch.allclose(output, mixing(message_only))
+
+
+def test_node_mixing_stays_finite_on_a_long_chain():
+    graph = _chain_graph(num_nodes=512, neighbours=16)
+    model = NequIP(in_dim=5, edge_dim=3, hidden_dim=32, num_layers=6,
+                   residual="identity", node_mixing="contractions")
+
+    output = model(graph)
+    output.irreps.pow(2).sum().backward()
+
+    assert torch.isfinite(output.irreps).all()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+
+def test_residual_scale_multiplies_both_residual_updates():
+    """One constant, applied to the message update and the on-node update alike."""
+    config = dict(in_dim=5, edge_dim=3, hidden_dim=8, num_layers=3,
+                  irreps_target="8x0e + 4x1o + 2x2e", residual="identity",
+                  node_mixing="contractions")
+    torch.manual_seed(3)
+    full = NequIP(**config).layers[1]
+    torch.manual_seed(3)
+    halved = NequIP(**config, residual_scale=0.5).layers[1]
+
+    states = torch.randn(4, full.gate.irreps_out.dim)
+    edges = torch.tensor([[0, 1], [1, 2]])
+    harmonics = torch.randn(2, 9)  # spherical harmonics up to l = 2
+    radial_input = torch.randn(2, 4)
+
+    message = full.gate(full.message_mix(_pool(full, states, edges, harmonics, radial_input))
+                        + full.self_connection(states))
+    expected = states + 0.5 * message
+    expected = expected + 0.5 * halved.mixing(expected)
+
+    torch.testing.assert_close(
+        halved(states, edges, harmonics, radial_input), expected, atol=1e-5, rtol=1e-4,
+    )
+
+
+def _pool(layer, states, edges, harmonics, radial_input):
+    from equimol.utils import segment_sum
+
+    src, dst = edges
+    message = layer.tp(layer.input_mix(states)[src], harmonics, layer.radial(radial_input))
+    pooled = segment_sum(message, dst, states.shape[0])
+    degree = segment_sum(message.new_ones((dst.numel(), 1)), dst, states.shape[0])
+    return pooled * degree.clamp_min(1).rsqrt()
+
+
+def test_residual_scale_holds_activation_growth_with_depth():
+    """1/sqrt(num_layers) keeps the stream near one block's scale instead of compounding."""
+    config = dict(in_dim=5, edge_dim=3, hidden_dim=64, num_layers=6,
+                  irreps_target="64x0e + 64x1o + 8x2e", residual="identity",
+                  node_mixing="contractions")
+    graph = _chain_graph(num_nodes=96, neighbours=12)
+
+    torch.manual_seed(0)
+    unscaled = NequIP(**config)(graph).irreps.pow(2).mean().sqrt()
+    torch.manual_seed(0)
+    scaled = NequIP(**config, residual_scale=6 ** -0.5)(graph).irreps.pow(2).mean().sqrt()
+
+    assert scaled < unscaled
+
+
+def test_residual_scale_rejects_non_positive_values():
+    for bad in (0.0, -1.0, float("nan")):
+        with pytest.raises(ValueError, match="residual_scale"):
+            NequIP(in_dim=5, edge_dim=3, hidden_dim=8, num_layers=2, residual_scale=bad)

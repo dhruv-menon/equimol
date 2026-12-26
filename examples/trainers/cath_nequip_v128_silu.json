@@ -17,5 +17,8 @@
   "normalization": "none",
   "irreps_layout": "sorted",
   "gate_activation": "silu",
+  "residual": "none",
+  "node_mixing": "none",
+  "residual_scale": 1.0,
   "seed": 0
 }

@@ -25,6 +25,7 @@ from equimol.backbones import build as build_backbone
 from equimol.backbones.nequip import (
     GATE_ACTIVATIONS,
     IRREPS_LAYOUTS,
+    NODE_MIXINGS,
     RESIDUALS,
     LEGACY_OPTIONS,
     NORMALIZATIONS,
@@ -245,6 +246,8 @@ def build_denoiser(pipeline: GraphPipeline, args: argparse.Namespace) -> Backbon
         backbone_options["gate_activation"] = args.gate_activation
         backbone_options["irreps_layout"] = args.irreps_layout
         backbone_options["residual"] = args.residual
+        backbone_options["node_mixing"] = args.node_mixing
+        backbone_options["residual_scale"] = args.residual_scale
     backbone = build_backbone(
         args.backbone,
         in_dim=pipeline.node_dim + args.time_dim,
@@ -295,6 +298,8 @@ def checkpoint_metadata(
         "gate_activation": args.gate_activation,
         "irreps_layout": args.irreps_layout,
         "residual": args.residual,
+        "node_mixing": args.node_mixing,
+        "residual_scale": args.residual_scale,
         "node_dim": pipeline.node_dim,
         "edge_dim": pipeline.edge_dim,
         "pipeline": pipeline_spec(args),
@@ -367,6 +372,11 @@ def main() -> None:
                         help="NequIP intermediate irrep order; 'unsorted' reproduces pre-correction runs")
     parser.add_argument("--residual", choices=RESIDUALS, default="none",
                         help="NequIP identity path around each interaction after the first")
+    parser.add_argument("--node-mixing", choices=NODE_MIXINGS, default="none",
+                        help="NequIP on-node invariant contractions of l > 0 features")
+    parser.add_argument("--residual-scale", type=float, default=1.0,
+                        help="NequIP constant on both residual updates; 1/sqrt(num_layers) "
+                             "holds accumulated variance at one block's scale")
     parser.add_argument("--time-dim", type=int, default=32)
     parser.add_argument("--knn", type=int, default=16)
     parser.add_argument("--cutoff", type=float, default=1.25, help="RBF cutoff in normalized coordinate units")
@@ -392,6 +402,8 @@ def main() -> None:
         parser.error("--grad-clip must be finite and positive")
     if not math.isfinite(args.bond_loss_weight) or args.bond_loss_weight < 0:
         parser.error("--bond-loss-weight must be finite and non-negative")
+    if not math.isfinite(args.residual_scale) or args.residual_scale <= 0:
+        parser.error("--residual-scale must be finite and positive")
     if not 0 < args.bond_min_alpha_bar <= 1:
         parser.error("--bond-min-alpha-bar must be in (0, 1]")
     if args.irreps_target is not None:
@@ -413,6 +425,8 @@ def main() -> None:
         ("--gate-activation", args.gate_activation, "sigmoid"),
         ("--irreps-layout", args.irreps_layout, "sorted"),
         ("--residual", args.residual, "none"),
+        ("--node-mixing", args.node_mixing, "none"),
+        ("--residual-scale", args.residual_scale, 1.0),
     ):
         if value != default and args.backbone != "nequip-e3":
             parser.error(f"{flag} requires --backbone nequip-e3")
