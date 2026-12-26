@@ -25,6 +25,7 @@ from equimol.backbones import build as build_backbone
 from equimol.backbones.nequip import (
     GATE_ACTIVATIONS,
     IRREPS_LAYOUTS,
+    RESIDUALS,
     LEGACY_OPTIONS,
     NORMALIZATIONS,
     RADIAL_INITS,
@@ -243,6 +244,7 @@ def build_denoiser(pipeline: GraphPipeline, args: argparse.Namespace) -> Backbon
         backbone_options["normalization"] = args.normalization
         backbone_options["gate_activation"] = args.gate_activation
         backbone_options["irreps_layout"] = args.irreps_layout
+        backbone_options["residual"] = args.residual
     backbone = build_backbone(
         args.backbone,
         in_dim=pipeline.node_dim + args.time_dim,
@@ -292,6 +294,7 @@ def checkpoint_metadata(
         "normalization": args.normalization,
         "gate_activation": args.gate_activation,
         "irreps_layout": args.irreps_layout,
+        "residual": args.residual,
         "node_dim": pipeline.node_dim,
         "edge_dim": pipeline.edge_dim,
         "pipeline": pipeline_spec(args),
@@ -354,14 +357,16 @@ def main() -> None:
     parser.add_argument("--irreps-target", type=Irreps, help="NequIP hidden irreps, including a 1o vector channel")
     parser.add_argument("--radial-init-gain", type=float,
                         help="NequIP radial output gain at initialization; --radial-init legacy only")
-    parser.add_argument("--radial-init", choices=RADIAL_INITS, default="forward",
-                        help="NequIP radial weight scaling; 'legacy' reproduces pre-correction runs")
-    parser.add_argument("--normalization", choices=NORMALIZATIONS, default="rms",
-                        help="NequIP equivariant normalisation on the gate input")
+    parser.add_argument("--radial-init", choices=RADIAL_INITS, default="legacy",
+                        help="NequIP radial weight scaling; 'forward' is scale-correct but trains worse")
+    parser.add_argument("--normalization", choices=NORMALIZATIONS, default="none",
+                        help="NequIP equivariant normalisation on the gate input; costs accuracy so far")
     parser.add_argument("--gate-activation", choices=sorted(GATE_ACTIVATIONS), default="sigmoid",
                         help="NequIP gating nonlinearity; official NequIP uses silu")
     parser.add_argument("--irreps-layout", choices=IRREPS_LAYOUTS, default="sorted",
                         help="NequIP intermediate irrep order; 'unsorted' reproduces pre-correction runs")
+    parser.add_argument("--residual", choices=RESIDUALS, default="none",
+                        help="NequIP identity path around each interaction after the first")
     parser.add_argument("--time-dim", type=int, default=32)
     parser.add_argument("--knn", type=int, default=16)
     parser.add_argument("--cutoff", type=float, default=1.25, help="RBF cutoff in normalized coordinate units")
@@ -403,10 +408,11 @@ def main() -> None:
         if args.radial_init != "legacy":
             parser.error("--radial-init-gain requires --radial-init legacy")
     for flag, value, default in (
-        ("--radial-init", args.radial_init, "forward"),
-        ("--normalization", args.normalization, "rms"),
+        ("--radial-init", args.radial_init, "legacy"),
+        ("--normalization", args.normalization, "none"),
         ("--gate-activation", args.gate_activation, "sigmoid"),
         ("--irreps-layout", args.irreps_layout, "sorted"),
+        ("--residual", args.residual, "none"),
     ):
         if value != default and args.backbone != "nequip-e3":
             parser.error(f"{flag} requires --backbone nequip-e3")
