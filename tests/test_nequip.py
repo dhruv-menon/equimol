@@ -2,7 +2,7 @@ import pytest
 import torch
 from e3nn import o3
 
-from equimol.backbones.nequip import LEGACY_OPTIONS, NequIP
+from equimol.backbones.nequip import LEGACY_OPTIONS, InvariantNodeMixing, NequIP
 from equimol.graphs.batch import GraphBatch
 
 pytestmark = pytest.mark.backbones
@@ -414,8 +414,6 @@ def test_identity_residual_lets_magnitude_grow_with_depth():
 
 
 def _mixing(irreps: str):
-    from equimol.backbones.nequip import InvariantNodeMixing
-
     return o3.Irreps(irreps), InvariantNodeMixing(o3.Irreps(irreps))
 
 
@@ -535,6 +533,67 @@ def test_rank_two_contractions_influence_the_vector_output():
     assert not torch.allclose(reference.vectors, ablated.vectors, atol=1e-6)
     assert not torch.allclose(reference.scalars, ablated.scalars, atol=1e-6)
     torch.testing.assert_close(reference.vectors, restored.vectors)
+
+
+def test_node_mixing_coefficients_grow_at_most_linearly_with_the_feature_scale():
+    """The MLP sees magnitudes, not contractions, so the branch stays quadratic overall.
+
+    Feeding the contraction into the MLP as well makes every coefficient it emits scale
+    with the square of the feature scale and the branch cubic, which is the feedback loop
+    that diverged a training run at epoch 13.
+    """
+    irreps, mixing = _mixing("8x0e + 4x1o")
+    torch.manual_seed(0)
+    features = torch.randn(64, irreps.dim)
+    block = irreps.slices()[1]
+
+    def peak_gain(scale: float) -> float:
+        scaled = features * scale
+        with torch.no_grad():
+            update = mixing(scaled)[:, block].reshape(64, 4, 3)
+            direction = mixing.mix_a[0](scaled[:, block].reshape(64, 4, 3).mT).mT
+        gain = (update * direction).sum(dim=-1) / direction.pow(2).sum(dim=-1)
+        return gain.abs().max().item()
+
+    # Sixteen times the features must not mean anything like 16^2 times the gain. A
+    # generous bound on "linear" still separates it from quadratic by an order.
+    assert peak_gain(16.0) < 32.0 * max(peak_gain(1.0), 1e-3)
+
+
+def test_node_mixing_injects_contractions_channel_wise_and_only_into_even_scalars():
+    """Each scalar channel gets its own mix of the contractions, not one shared number.
+
+    Reducing every weighted contraction to a single value and broadcasting it over the
+    block makes the injected term rank one: the whole quadratic signal lands identically
+    in all 128 scalar channels and drives everything downstream together.
+    """
+    irreps, mixing = _mixing("8x0e + 4x1o")
+    torch.manual_seed(0)
+    features = torch.randn(64, irreps.dim)
+    block = irreps.slices()[0]
+
+    with torch.no_grad():
+        full = mixing(features)[:, block]
+        saved = mixing.contraction_mix.weight.clone()
+        mixing.contraction_mix.weight.zero_()
+        # With the projection silenced, the scalars get only the MLP's shift, so the
+        # difference is exactly what the contractions injected.
+        injected = full - mixing(features)[:, block]
+        mixing.contraction_mix.weight.copy_(saved)
+
+    assert injected.abs().max() > 0
+    # Not a constant repeated across the block: the spread over channels must be
+    # comparable to the term's own size, which a broadcast value makes exactly zero.
+    spread = injected.std(dim=-1).mean()
+    assert spread > 0.2 * injected.abs().mean()
+
+    # Parity: both invariants are even, so an odd scalar block must receive only the
+    # MLP's shift, never a contraction.
+    odd = InvariantNodeMixing(o3.Irreps("4x0o + 4x1o"))
+    assert odd.contraction_mix is None
+    mixed = InvariantNodeMixing(o3.Irreps("4x0o + 6x0e + 4x1o"))
+    assert mixed.contraction_mix is not None
+    assert mixed.contraction_mix.out_features == 6
 
 
 def test_node_mixing_is_the_identity_when_there_is_nothing_to_contract():

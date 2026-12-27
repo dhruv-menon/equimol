@@ -352,12 +352,28 @@ class InvariantNodeMixing(nn.Module):
     product of the traceless symmetric tensors the five components encode, and no
     Clebsch-Gordan machinery is needed to form it.
 
-    Those invariants join the node's scalars in one MLP, whose outputs are a shift on
-    the scalars, a weight on each contraction, and one signed gain per higher-order
-    channel:
+    Only ``magnitude`` joins the node's scalars in the MLP, as in PaiNN. The MLP's
+    outputs are a shift on the scalars, a weight on each contraction, and one signed gain
+    per higher-order channel:
 
-        scalars     <- shift + sum_l gate_l * contraction_l
+        scalars     <- shift + P(weight * contraction)
         x_l[u, m]   <- gain_l[u] * A_l[u, m].
+
+    ``contraction`` is deliberately kept out of the MLP's input. It is quadratic in the
+    features, so feeding it in makes every coefficient the MLP emits grow with the square
+    of the feature scale, and the branch as a whole cubic: once the weights drift upward
+    the features, the contractions and the coefficients amplify one another. A run of the
+    recommended config diverged at epoch 13 from exactly that loop. Magnitude is
+    homogeneous of degree one, so the MLP's input tracks the feature scale linearly and
+    the contraction enters only where PaiNN puts it, multiplying an output.
+
+    ``P`` is a bias-free channel mixing from the higher-order channels onto the even
+    scalars, standing in for PaiNN's one-to-one ``dot_gate * dot`` where the two blocks
+    need not have equal width. It replaces summing every weighted contraction into a
+    single number and broadcasting that over the block: that sum grew with the channel
+    count rather than staying O(1) per channel, and put the same quadratic quantity in
+    every scalar channel. Only even scalar blocks receive it, since both invariants are
+    even (a product of two features of equal parity).
 
     The gains are signed and unbounded, unlike the Gate's, so this branch can amplify a
     higher-order channel as well as damp it, and ``contraction`` carries the sign that
@@ -365,9 +381,7 @@ class InvariantNodeMixing(nn.Module):
     third mixing, which keeps the branch at two channel mixings per block.
 
     Equivariance holds because every coefficient multiplying an l > 0 feature is
-    invariant, and parity because ``magnitude`` and ``contraction`` are both even
-    (a product of two features of equal parity), so they only ever enter scalars of the
-    parity they already had.
+    invariant.
     """
 
     def __init__(self, irreps: o3.Irreps, hidden_dim: int | None = None, eps: float = 1e-8) -> None:
@@ -377,6 +391,9 @@ class InvariantNodeMixing(nn.Module):
         self.irreps = o3.Irreps(irreps)
         self.eps = eps
         self.scalar_blocks = [block for (_, ir), block in zip(self.irreps, self.irreps.slices()) if ir.l == 0]
+        self.even_blocks = [
+            block for (_, ir), block in zip(self.irreps, self.irreps.slices()) if ir.l == 0 and ir.p == 1
+        ]
         self.higher = [
             (mul, ir.dim, block)
             for (mul, ir), block in zip(self.irreps, self.irreps.slices())
@@ -386,20 +403,24 @@ class InvariantNodeMixing(nn.Module):
         higher_mul = sum(mul for mul, _, _ in self.higher)
         if not self.higher or not scalar_dim:
             # Nothing to feed back, or nowhere to feed it: the branch is the identity.
-            self.mix_a = self.mix_b = self.update = None
+            self.mix_a = self.mix_b = self.update = self.contraction_mix = None
             return
 
         self.mix_a = nn.ModuleList(nn.Linear(mul, mul, bias=False) for mul, _, _ in self.higher)
         self.mix_b = nn.ModuleList(nn.Linear(mul, mul, bias=False) for mul, _, _ in self.higher)
         width = hidden_dim or scalar_dim
         self.update = nn.Sequential(
-            # Invariants in: the scalars themselves, plus a magnitude and a contraction
-            # per higher-order channel.
-            nn.Linear(scalar_dim + 2 * higher_mul, width),
+            # Invariants in: the scalars themselves, plus a magnitude per higher-order
+            # channel. Degree one in the features, so the MLP stays scale-linear.
+            nn.Linear(scalar_dim + higher_mul, width),
             nn.SiLU(),
             # Out: a scalar shift, one weight per contraction, one gain per channel.
             nn.Linear(width, scalar_dim + 2 * higher_mul),
         )
+        # Default nn.Linear init is uniform(+-1/sqrt(higher_mul)), so the projection keeps
+        # the injected contraction O(1) per scalar channel however many channels feed it.
+        even_dim = sum(block.stop - block.start for block in self.even_blocks)
+        self.contraction_mix = nn.Linear(higher_mul, even_dim, bias=False) if even_dim else None
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         if self.update is None:
@@ -417,7 +438,7 @@ class InvariantNodeMixing(nn.Module):
             contractions.append((a * b).sum(dim=-1))
             directions.append(a)
 
-        invariants = torch.cat([scalars, *magnitudes, *contractions], dim=-1)
+        invariants = torch.cat([scalars, *magnitudes], dim=-1)
         shift, weights, gains = self.update(invariants).split(
             [scalars.shape[-1], sum(m for m, _, _ in self.higher), sum(m for m, _, _ in self.higher)],
             dim=-1,
@@ -429,12 +450,15 @@ class InvariantNodeMixing(nn.Module):
             span = block.stop - block.start
             update[:, block] = shift[:, offset:offset + span]
             offset += span
-        # Every contraction is weighted and summed into the first scalar block. The MLP
-        # has already mixed them channel by channel, so one reduction keeps the branch
-        # cheap without losing which channel contributed what.
-        weighted = (weights * torch.cat(contractions, dim=-1)).sum(dim=-1, keepdim=True)
-        first = self.scalar_blocks[0]
-        update[:, first] = update[:, first] + weighted
+        # Each contraction is weighted, then mixed onto the even scalars channel by
+        # channel rather than reduced to one number and broadcast.
+        if self.contraction_mix is not None:
+            weighted = self.contraction_mix(weights * torch.cat(contractions, dim=-1))
+            offset = 0
+            for block in self.even_blocks:
+                span = block.stop - block.start
+                update[:, block] = update[:, block] + weighted[:, offset:offset + span]
+                offset += span
 
         offset = 0
         for index, (mul, _, block) in enumerate(self.higher):
