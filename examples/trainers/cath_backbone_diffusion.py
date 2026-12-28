@@ -238,6 +238,8 @@ def build_denoiser(pipeline: GraphPipeline, args: argparse.Namespace) -> Backbon
     BackboneDenoiser concatenates the timestep embedding onto h.
     """
     backbone_options = {}
+    if args.backbone == "painn2":
+        backbone_options["tensor_dim"] = args.tensor_dim
     if args.backbone == "nequip-e3":
         backbone_options["radial_init_gain"] = getattr(args, "radial_init_gain", 1.0)
         backbone_options["irreps_target"] = getattr(args, "irreps_target", None)
@@ -299,6 +301,7 @@ def checkpoint_metadata(
         "irreps_layout": args.irreps_layout,
         "residual": args.residual,
         "node_mixing": args.node_mixing,
+        "tensor_dim": args.tensor_dim,
         "residual_scale": args.residual_scale,
         "node_dim": pipeline.node_dim,
         "edge_dim": pipeline.edge_dim,
@@ -360,6 +363,8 @@ def main() -> None:
     parser.add_argument("--hidden-dim", type=int, default=128)
     parser.add_argument("--num-layers", type=int, default=6)
     parser.add_argument("--irreps-target", type=Irreps, help="NequIP hidden irreps, including a 1o vector channel")
+    parser.add_argument("--tensor-dim", type=int, default=None,
+                        help="PaiNN2 rank-2 channel count; defaults to hidden_dim // 4")
     parser.add_argument("--radial-init-gain", type=float,
                         help="NequIP radial output gain at initialization; --radial-init legacy only")
     parser.add_argument("--radial-init", choices=RADIAL_INITS, default="legacy",
@@ -406,6 +411,15 @@ def main() -> None:
         parser.error("--residual-scale must be finite and positive")
     if not 0 < args.bond_min_alpha_bar <= 1:
         parser.error("--bond-min-alpha-bar must be in (0, 1]")
+    if args.tensor_dim is not None and args.backbone != "painn2":
+        parser.error("--tensor-dim requires --backbone painn2")
+    if args.backbone == "painn2":
+        # Resolve it here rather than leaving None in the metadata: a checkpoint has to
+        # name the width it was trained at, not defer to whatever the default is later.
+        if args.tensor_dim is None:
+            args.tensor_dim = max(1, args.hidden_dim // 4)
+        if args.tensor_dim < 1:
+            parser.error("--tensor-dim must be positive")
     if args.irreps_target is not None:
         if args.backbone != "nequip-e3":
             parser.error("--irreps-target requires --backbone nequip-e3")
@@ -451,6 +465,11 @@ def main() -> None:
         if args.irreps_target is not None and args.irreps_target != saved_irreps:
             parser.error("--irreps-target can only be changed for a fresh run")
         args.irreps_target = saved_irreps
+        saved_tensor_dim = metadata.get("tensor_dim")
+        if saved_tensor_dim is not None:
+            if args.tensor_dim != saved_tensor_dim:
+                parser.error("--tensor-dim can only be changed for a fresh run")
+            args.tensor_dim = saved_tensor_dim
         # A checkpoint from before the radial and normalisation correction records none
         # of these, and its weights match the architecture they default to. Resuming
         # must rebuild that architecture, not silently train a different one.
