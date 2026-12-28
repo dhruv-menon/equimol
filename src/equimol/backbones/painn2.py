@@ -35,10 +35,24 @@ def stf_outer(left: Tensor, right: Tensor) -> Tensor:
     return stf(torch.einsum("...i,...j->...ij", left, right))
 
 
+def to_tensor_width(projection: nn.Linear, values: Tensor) -> Tensor:
+    """Mix the channel axis of [..., H, 3] or [..., H] down to T, leaving xyz alone."""
+    if values.dim() == 2:
+        return projection(values)
+    return projection(values.mT).mT
+
+
+def to_vector_width(projection: nn.Linear, values: Tensor) -> Tensor:
+    """Mix the channel axis of [..., T, 3] or [..., T] up to H, leaving xyz alone."""
+    if values.dim() == 2:
+        return projection(values)
+    return projection(values.mT).mT
+
+
 class PaiNN2Block(nn.Module):
     """Residual message passing and atomwise mixing over scalars, vectors and tensors.
 
-    PaiNN carries s [N, H] and v [N, H, 3]; this adds Q [N, H, 3, 3], symmetric and
+    PaiNN carries s [N, H] and v [N, H, 3]; this adds Q [N, T, 3, 3], symmetric and
     traceless, so the state transforms as (s, R v, R Q R^T) for R in O(3).
 
     Every coefficient is a learned invariant, and parity decides where each may act:
@@ -47,29 +61,54 @@ class PaiNN2Block(nn.Module):
     may feed Q, Q n and A w may feed v, and ||Q|| and A : B may feed s. The products
     needed to move between ranks are all plain einsums on 3x3 matrices, with no
     Clebsch-Gordan machinery.
+
+    T is independent of H and smaller by default. Three of the seven gates are spent
+    entirely on rank 2 and a fourth on carrying it back to the vectors, so a T-wide gate
+    is a T-wide output projection: at T = H the three gate layers hold 72% of the
+    parameters, and the gate width 3H + 4T is what keeps that in proportion. Where the
+    two widths meet, a bias-free channel mixing converts between them -- H -> T on the
+    vectors entering a rank-2 product, T -> H on each rank-2 quantity leaving for the
+    vectors or the scalars. Those mixings act on the channel axis only, so they commute
+    with rotation and carry no parity of their own.
     """
 
-    def __init__(self, hidden_dim: int, edge_dim: int) -> None:
+    def __init__(self, hidden_dim: int, edge_dim: int, tensor_dim: int) -> None:
         super().__init__()
+        gate_dim = 3 * hidden_dim + 4 * tensor_dim
+        self.hidden_dim = hidden_dim
+        self.tensor_dim = tensor_dim
         self.node_message = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
             nn.SiLU(),
-            nn.Linear(hidden_dim, 7 * hidden_dim),
+            nn.Linear(hidden_dim, gate_dim),
         )
         self.edge_filter = nn.Sequential(
             nn.Linear(edge_dim + 1, hidden_dim),
             nn.SiLU(),
-            nn.Linear(hidden_dim, 7 * hidden_dim),
+            nn.Linear(hidden_dim, gate_dim),
         )
         self.channel_Uv = nn.Linear(hidden_dim, hidden_dim, bias=False)
         self.channel_Vv = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.channel_Uq = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.channel_Vq = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.channel_Uq = nn.Linear(tensor_dim, tensor_dim, bias=False)
+        self.channel_Vq = nn.Linear(tensor_dim, tensor_dim, bias=False)
+        # Where H and T meet. Narrowing happens before an outer product and widening
+        # after a contraction, so the 3x3 work is always done at the smaller width.
+        self.message_vector_in = nn.Linear(hidden_dim, tensor_dim, bias=False)
+        self.message_tensor_out = nn.Linear(tensor_dim, hidden_dim, bias=False)
+        self.mix_vector_in = nn.Linear(hidden_dim, tensor_dim, bias=False)
+        self.mix_left_in = nn.Linear(hidden_dim, tensor_dim, bias=False)
+        self.mix_tensor_out = nn.Linear(tensor_dim, hidden_dim, bias=False)
+        self.mix_trace_out = nn.Linear(tensor_dim, hidden_dim, bias=False)
         self.update = nn.Sequential(
-            nn.Linear(3 * hidden_dim, hidden_dim),
+            nn.Linear(2 * hidden_dim + tensor_dim, hidden_dim),
             nn.SiLU(),
-            nn.Linear(hidden_dim, 7 * hidden_dim),
+            nn.Linear(hidden_dim, gate_dim),
         )
+
+    def _split(self, gates: Tensor) -> tuple[Tensor, ...]:
+        """Three H-wide gates for the scalar and vector sides, four T-wide for rank 2."""
+        hidden, tensor = self.hidden_dim, self.tensor_dim
+        return gates.split([hidden, hidden, hidden, tensor, tensor, tensor, tensor], dim=-1)
 
     def message(
         self,
@@ -80,17 +119,18 @@ class PaiNN2Block(nn.Module):
         direction: Tensor,
         edge_features: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        """Sum scalar [N, H], vector [N, H, 3] and tensor [N, H, 3, 3] residuals at destinations.
+        """Sum scalar [N, H], vector [N, H, 3] and tensor [N, T, 3, 3] residuals at destinations.
 
         Seven gates per edge, from the source's scalars times the edge filter:
 
             m0 = a
-            m1 = b v_j + c n + d Q_j n
-            m2 = e Q_j + f STF(n (x) n) + g STF(v_j (x) n)
+            m1 = b v_j + c n + P(d Q_j n)
+            m2 = e Q_j + f STF(n (x) n) + g STF(P(v_j) (x) n)
 
         The vector message gains ``d Q_j n`` over PaiNN's, which is the only route by
         which rank 2 reaches the prediction, and the tensor message is built from the
-        edge direction and from the source's own vectors.
+        edge direction and from the source's own vectors. P narrows or widens the
+        channel axis where the two widths meet; it is the identity in width when T = H.
         """
         src, dst = edge_index
         gates = self.node_message(scalars)[src] * self.edge_filter(edge_features)
@@ -102,17 +142,21 @@ class PaiNN2Block(nn.Module):
             tensor_carry_gate,
             tensor_direction_gate,
             vector_tensor_gate,
-        ) = gates.chunk(7, dim=-1)
+        ) = self._split(gates)
+
+        # Narrow per node, not per edge: the gather is the expensive part.
+        narrowed = to_tensor_width(self.message_vector_in, vectors)
+        rotated = tensor_vector_gate[..., None] * torch.einsum("etij,ej->eti", tensors[src], direction)
 
         vector_message = (carry_gate[..., None] * vectors[src]
                           + direction_gate[..., None] * direction[:, None]
-                          + tensor_vector_gate[..., None] * torch.einsum("ehij,ej->ehi", tensors[src], direction))
+                          + to_vector_width(self.message_tensor_out, rotated))
 
         tensor_message = (tensor_carry_gate[..., None, None] * tensors[src]
                           + tensor_direction_gate[..., None, None]
                           * stf_outer(direction[:, None, :], direction[:, None, :])
                           + vector_tensor_gate[..., None, None]
-                          * stf_outer(vectors[src], direction[:, None, :]))
+                          * stf_outer(narrowed[src], direction[:, None, :]))
 
         num_nodes = scalars.shape[0]
         delta_scalars = segment_sum(scalar_gate, dst, num_nodes)
@@ -131,9 +175,9 @@ class PaiNN2Block(nn.Module):
         With u = U_v v, w = V_v v, A = U_Q Q and B = V_Q Q, the invariants are the dot
         product u . w and the Frobenius product A : B, and the MLP reads [s, ||w||, ||B||_F]:
 
-            ds = alpha + beta (u . w) + gamma (A : B)
-            dv = delta u + epsilon A w
-            dQ = zeta A + eta STF(u (x) w)
+            ds = alpha + beta (u . w) + P(gamma (A : B))
+            dv = delta u + P(epsilon A P(w))
+            dQ = zeta A + eta STF(P(u) (x) P(w))
 
         ``A w`` is PaiNN's vector update with a rank-2 rotation applied, and
         ``STF(u (x) w)`` is the dual of PaiNN's ``u . w``: one contracts two vectors to
@@ -151,16 +195,20 @@ class PaiNN2Block(nn.Module):
         frobenius_norm = torch.linalg.matrix_norm(B, ord="fro")
 
         gates = self.update(torch.cat((scalars, euclidean_norm, frobenius_norm), dim=-1))
-        alpha, beta, gamma, delta, epsilon, zeta, eta = gates.chunk(7, dim=-1)
+        alpha, beta, delta, gamma, epsilon, zeta, eta = self._split(gates)
 
-        delta_scalars = alpha + beta * dot + gamma * trace
+        narrow_u = to_tensor_width(self.mix_left_in, u)
+        narrow_w = to_tensor_width(self.mix_vector_in, w)
+        rotated = epsilon[..., None] * torch.einsum("ntij,ntj->nti", A, narrow_w)
+
+        delta_scalars = alpha + beta * dot + to_vector_width(self.mix_trace_out, gamma * trace)
         delta_vectors = (
             delta[..., None] * u
-            + epsilon[..., None] * torch.einsum("nhij,nhj->nhi", A, w)
+            + to_vector_width(self.mix_tensor_out, rotated)
         )
         delta_tensors = (
             zeta[..., None, None] * A
-            + eta[..., None, None] * stf_outer(u, w)
+            + eta[..., None, None] * stf_outer(narrow_u, narrow_w)
         )
         return delta_scalars, delta_vectors, delta_tensors
 
@@ -189,15 +237,34 @@ class PaiNN2(Backbone):
 
     The rank-2 state is internal: it starts at zero, is built from geometry as the
     layers run, and reaches the output only through the vectors it rotates.
+
+    ``tensor_dim`` is its channel count, a quarter of ``hidden_dim`` unless given. Rank 2
+    is a supporting representation here, not the one the prediction is read from, and a
+    quarter mirrors the ratio these models are usually built with; at the full width the
+    gate projections dominate the parameter count.
     """
 
     symmetry = "E3"
 
-    def __init__(self, in_dim: int, edge_dim: int = 0, hidden_dim: int = 128, num_layers: int = 4) -> None:
+    def __init__(
+        self,
+        in_dim: int,
+        edge_dim: int = 0,
+        hidden_dim: int = 128,
+        num_layers: int = 4,
+        tensor_dim: int | None = None,
+    ) -> None:
         super().__init__()
+        if tensor_dim is None:
+            tensor_dim = max(1, hidden_dim // 4)
+        if tensor_dim < 1:
+            raise ValueError(f"tensor_dim must be positive, got {tensor_dim}")
         self.hidden_dim = hidden_dim
+        self.tensor_dim = tensor_dim
         self.input_projection = nn.Linear(in_dim, hidden_dim)
-        self.layers = nn.ModuleList(PaiNN2Block(hidden_dim, edge_dim) for _ in range(num_layers))
+        self.layers = nn.ModuleList(
+            PaiNN2Block(hidden_dim, edge_dim, tensor_dim) for _ in range(num_layers)
+        )
 
     @property
     def scalar_dim(self) -> int:
@@ -210,7 +277,7 @@ class PaiNN2(Backbone):
     def forward(self, graph: GraphBatch) -> BackboneOutput:
         scalars = self.input_projection(graph.h)
         vectors = scalars.new_zeros((*scalars.shape, 3))
-        tensors = scalars.new_zeros((*scalars.shape, 3, 3))
+        tensors = scalars.new_zeros((scalars.shape[0], self.tensor_dim, 3, 3))
         edge_index = graph.edge_index.long()
         src, dst = edge_index
         relative = graph.x[src] - graph.x[dst]

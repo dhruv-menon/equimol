@@ -32,7 +32,7 @@ def _states(model: PaiNN2, graph: GraphBatch) -> list[tuple[torch.Tensor, torch.
     """Run the layers by hand and keep (s, v, Q) after each one."""
     scalars = model.input_projection(graph.h)
     vectors = scalars.new_zeros((*scalars.shape, 3))
-    tensors = scalars.new_zeros((*scalars.shape, 3, 3))
+    tensors = scalars.new_zeros((scalars.shape[0], model.tensor_dim, 3, 3))
     edge_index = graph.edge_index.long()
     source, destination = edge_index
     relative = graph.x[source] - graph.x[destination]
@@ -178,10 +178,10 @@ def test_rank_two_reaches_the_vectors_through_both_of_its_routes():
     through the scalars whether or not rank 2 ever reaches a vector.
     """
     torch.manual_seed(0)
-    block = PaiNN2Block(hidden_dim=8, edge_dim=5)
+    block = PaiNN2Block(hidden_dim=8, edge_dim=5, tensor_dim=2)
     scalars = torch.randn(6, 8)
     vectors = torch.randn(6, 8, 3)
-    tensors = stf(torch.randn(6, 8, 3, 3))
+    tensors = stf(torch.randn(6, 2, 3, 3))
     edge_index = torch.stack((torch.tensor([0, 1, 2, 3]), torch.tensor([1, 2, 3, 4])))
     direction = torch.nn.functional.normalize(torch.randn(4, 3), dim=-1)
     features = torch.randn(4, 6)
@@ -206,10 +206,10 @@ def test_the_contractions_use_both_of_their_mixings(mixing):
     moves only if the contraction really pairs two different mixings.
     """
     torch.manual_seed(0)
-    block = PaiNN2Block(hidden_dim=8, edge_dim=5)
+    block = PaiNN2Block(hidden_dim=8, edge_dim=5, tensor_dim=2)
     scalars = torch.randn(6, 8)
     vectors = torch.randn(6, 8, 3)
-    tensors = stf(torch.randn(6, 8, 3, 3))
+    tensors = stf(torch.randn(6, 2, 3, 3))
 
     with torch.no_grad():
         straight = block.mix(scalars, vectors, tensors)[0]
@@ -244,7 +244,7 @@ def test_forward_feeds_the_layers_unit_directions_and_the_distance():
         expected = model.layers[0](
             scalars,
             scalars.new_zeros((*scalars.shape, 3)),
-            scalars.new_zeros((*scalars.shape, 3, 3)),
+            scalars.new_zeros((scalars.shape[0], model.tensor_dim, 3, 3)),
             graph.edge_index,
             direction,
             torch.cat((distance, graph.edge_attr), dim=-1),
@@ -255,18 +255,32 @@ def test_forward_feeds_the_layers_unit_directions_and_the_distance():
     torch.testing.assert_close(output.vectors, expected[1])
 
 
-def test_gradients_reach_every_parameter_including_the_tensor_channels():
+def test_gradients_reach_every_parameter_except_three_at_the_boundaries():
+    """Only the first and last layers hold unreachable weights, for structural reasons.
+
+    v and Q are both exactly zero entering the first layer's message, so the two
+    projections that read them there have nothing to differentiate. And Q is discarded
+    after the last layer, so the projection feeding only its update is likewise idle.
+    Everything in between must train, which is what this pins: a narrowing or widening
+    matrix that silently never learns would otherwise look like a working pathway.
+    """
     torch.manual_seed(0)
-    model = PaiNN2(in_dim=7, edge_dim=5, hidden_dim=16, num_layers=3)
+    depth = 4
+    model = PaiNN2(in_dim=7, edge_dim=5, hidden_dim=16, num_layers=depth, tensor_dim=4)
     graph = _graph(torch.randn(20, 3) * 0.4)
 
-    model(graph).vectors.pow(2).mean().backward()
+    output = model(graph)
+    (output.vectors.pow(2).mean() + output.scalars.pow(2).mean()).backward()
 
-    dead = [
+    dead = {
         name for name, parameter in model.named_parameters()
         if parameter.grad is None or not torch.isfinite(parameter.grad).all() or parameter.grad.abs().max() == 0
-    ]
-    assert not dead, f"parameters with no, zero or non-finite gradient: {dead}"
+    }
+    assert dead == {
+        "layers.0.message_vector_in.weight",     # narrows v, which is zero here
+        "layers.0.message_tensor_out.weight",    # widens Q n, and Q is zero here
+        f"layers.{depth - 1}.mix_left_in.weight",  # feeds only the discarded Q update
+    }, f"unexpected set of unreachable parameters: {sorted(dead)}"
 
 
 def test_nodes_with_no_incoming_edges_stay_finite():
@@ -287,7 +301,8 @@ def test_nodes_with_no_incoming_edges_stay_finite():
     output = model(graph)
     assert torch.isfinite(output.vectors).all()
     output.vectors.pow(2).mean().backward()
-    assert all(torch.isfinite(parameter.grad).all() for parameter in model.parameters())
+    gradients = [p.grad for p in model.parameters() if p.grad is not None]
+    assert gradients and all(torch.isfinite(gradient).all() for gradient in gradients)
 
 
 def test_coincident_nodes_stay_finite():
@@ -318,10 +333,10 @@ def test_activations_do_not_run_away_with_depth():
 def test_the_block_adds_its_updates_rather_than_replacing_the_state():
     """Both stages are residual, as in PaiNN."""
     torch.manual_seed(0)
-    block = PaiNN2Block(hidden_dim=8, edge_dim=5)
+    block = PaiNN2Block(hidden_dim=8, edge_dim=5, tensor_dim=2)
     scalars = torch.randn(6, 8)
     vectors = torch.randn(6, 8, 3)
-    tensors = stf(torch.randn(6, 8, 3, 3))
+    tensors = stf(torch.randn(6, 2, 3, 3))
     edge_index = torch.stack((torch.tensor([0, 1, 2, 3]), torch.tensor([1, 2, 3, 4])))
     direction = torch.nn.functional.normalize(torch.randn(4, 3), dim=-1)
     features = torch.randn(4, 6)
@@ -337,12 +352,56 @@ def test_the_block_adds_its_updates_rather_than_replacing_the_state():
         torch.testing.assert_close(actual, wanted)
 
 
-def test_the_tensor_pathway_is_the_only_difference_in_width():
-    """Seven gates per edge and per node, against PaiNN's three."""
-    block = PaiNN2Block(hidden_dim=8, edge_dim=5)
+def test_the_gates_are_three_hidden_wide_and_four_tensor_wide():
+    """Seven gates against PaiNN's three, but only three of them at the full width.
 
-    assert block.node_message[-1].out_features == 7 * 8
-    assert block.edge_filter[-1].out_features == 7 * 8
-    assert block.update[-1].out_features == 7 * 8
-    # [s, ||w||, ||B||_F]
-    assert block.update[0].in_features == 3 * 8
+    Spending all seven at H is what made the three gate layers 72% of the parameters.
+    """
+    block = PaiNN2Block(hidden_dim=8, edge_dim=5, tensor_dim=2)
+    gate_dim = 3 * 8 + 4 * 2
+
+    assert block.node_message[-1].out_features == gate_dim
+    assert block.edge_filter[-1].out_features == gate_dim
+    assert block.update[-1].out_features == gate_dim
+    # [s, ||w||, ||B||_F] -- the Frobenius norm is one per tensor channel.
+    assert block.update[0].in_features == 2 * 8 + 2
+    # The rank-2 channel mixings are T x T, not H x H.
+    assert block.channel_Uq.weight.shape == (2, 2)
+    assert block.channel_Uv.weight.shape == (8, 8)
+
+
+def test_tensor_dim_defaults_to_a_quarter_of_hidden_dim():
+    assert PaiNN2(in_dim=7, edge_dim=5, hidden_dim=128, num_layers=1).tensor_dim == 32
+    assert PaiNN2(in_dim=7, edge_dim=5, hidden_dim=2, num_layers=1).tensor_dim == 1
+    assert PaiNN2(in_dim=7, edge_dim=5, hidden_dim=16, num_layers=1, tensor_dim=7).tensor_dim == 7
+    with pytest.raises(ValueError, match="tensor_dim must be positive"):
+        PaiNN2(in_dim=7, edge_dim=5, hidden_dim=16, num_layers=1, tensor_dim=0)
+
+
+def test_the_rank_two_state_carries_its_own_channel_count():
+    model = PaiNN2(in_dim=7, edge_dim=5, hidden_dim=16, num_layers=2, tensor_dim=3)
+    graph = _graph(torch.randn(12, 3) * 0.4)
+
+    with torch.no_grad():
+        scalars, vectors, tensors = _states(model, graph)[-1]
+
+    assert scalars.shape == (12, 16)
+    assert vectors.shape == (12, 16, 3)
+    assert tensors.shape == (12, 3, 3, 3)
+
+
+@pytest.mark.parametrize("tensor_dim", [1, 3, 16])
+def test_narrowing_the_rank_two_state_keeps_it_equivariant(tensor_dim):
+    """The channel mixings between the two widths touch only the channel axis."""
+    torch.manual_seed(0)
+    positions = torch.randn(16, 3) * 0.4
+    model = PaiNN2(in_dim=7, edge_dim=5, hidden_dim=16, num_layers=3, tensor_dim=tensor_dim).eval()
+    rotation = _rotation()
+
+    with torch.no_grad():
+        base = model(_graph(positions)).vectors
+        turned = model(_graph(positions @ rotation.mT)).vectors
+        flipped = model(_graph(-positions)).vectors
+
+    torch.testing.assert_close(turned, base @ rotation.mT, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(flipped, -base, atol=1e-5, rtol=1e-4)
