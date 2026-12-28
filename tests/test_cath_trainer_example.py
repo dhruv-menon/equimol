@@ -731,3 +731,44 @@ def test_sampler_rebuilds_the_legacy_architecture_when_metadata_predates_it(
     assert all(
         layer.message_mix.irreps_in == layer.tp.irreps_out for layer in model.backbone.layers
     )
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], 4),                        # hidden_dim 16 in _argv, so a quarter is 4
+        (["--tensor-dim", "3"], 3),
+    ],
+)
+def test_painn2_tensor_dim_round_trips_through_the_sampler(
+    corpus, tmp_path, monkeypatch, flags, expected,
+):
+    """The checkpoint names the rank-2 width, so the sampler rebuilds weights that load."""
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--backbone", "painn2", *flags))
+    trainer.main()
+
+    metadata = torch.load(tmp_path / "ckpt.pt", map_location="cpu", weights_only=True)["metadata"]
+    # Resolved, not left as None: the default must not be re-derived at load time.
+    assert metadata["tensor_dim"] == expected
+
+    model, _, _, _ = sampler_module.load_run(tmp_path / "ckpt.pt", torch.device("cpu"))
+    assert model.backbone.tensor_dim == expected
+    assert all(layer.channel_Uq.weight.shape == (expected, expected) for layer in model.backbone.layers)
+
+
+def test_tensor_dim_is_refused_for_other_backbones(corpus, tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--backbone", "painn", "--tensor-dim", "8"))
+    with pytest.raises(SystemExit):
+        trainer.main()
+
+
+def test_tensor_dim_cannot_be_changed_when_resuming(corpus, tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.argv", _argv(corpus, tmp_path, "--backbone", "painn2", "--tensor-dim", "3"))
+    trainer.main()
+
+    monkeypatch.setattr("sys.argv", _argv(
+        corpus, tmp_path, "--backbone", "painn2", "--tensor-dim", "5",
+        "--epochs", "2", "--resume-from", str(tmp_path / "ckpt.last.pt"),
+    ))
+    with pytest.raises(SystemExit):
+        trainer.main()

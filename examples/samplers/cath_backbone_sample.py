@@ -109,6 +109,8 @@ def build_denoiser(metadata: dict, pipeline: GraphPipeline) -> BackboneDenoiser:
     still loads strictly; a checkpoint that names them is rebuilt as it names itself.
     """
     backbone_options = {}
+    if metadata["backbone"] == "painn2" and metadata.get("tensor_dim") is not None:
+        backbone_options["tensor_dim"] = metadata["tensor_dim"]
     if metadata["backbone"] == "nequip-e3":
         backbone_options["irreps_target"] = metadata.get("irreps_target")
         for option, legacy in LEGACY_OPTIONS.items():
